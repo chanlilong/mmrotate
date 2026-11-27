@@ -110,6 +110,7 @@ class Settings:
     max_side_px: int | None = None
     # similarity
     similarity_profile: str | None = None
+    similarity_state_dir: str | None = None
     sim: SimilarityOverrides = field(default_factory=SimilarityOverrides)
     model_version: str | None = None
     feature_space: str | None = None
@@ -246,6 +247,12 @@ def build_parser() -> argparse.ArgumentParser:
         help='profile .npz written by tools/similarity/suggest_api_hyperparameters.py',
     )
     g.add_argument(
+        '--similarity-state-dir',
+        default=env('similarity_state_dir'),
+        help='directory the PCAs fitted through POST /fit are kept in, so they survive a '
+        'restart (mount a volume). Unset: fits live in memory only',
+    )
+    g.add_argument(
         '--sim-source',
         default=env('sim_source'),
         help='backbone | neck | head_cls | head_reg | head_cls@I | a+b',
@@ -306,6 +313,7 @@ def settings_from_args(argv: Sequence[str] | None = None) -> Settings:
         max_batch=int(a.max_batch),
         max_side_px=opt_int(a.max_side_px),
         similarity_profile=a.similarity_profile or None,
+        similarity_state_dir=a.similarity_state_dir or None,
         sim=SimilarityOverrides(
             source=a.sim_source,
             levels=a.sim_levels,

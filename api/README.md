@@ -97,14 +97,15 @@ again, then int8. A detector has more to offer:
 
 `FeatureSpec` (`api/features.py`) covers all of these:
 
-| Option (`--sim-*` flag) | Values | Base (with `--sim-*` flags) |
+| Option (`--sim-*` flag) | Values | When not given |
 |---|---|---|
-| `source` | `backbone`, `neck`, `head_cls`, `head_reg` (the final tower features, i.e. the predictors' input), `head_cls@I` / `head_reg@I` (the I-th stacked conv), or several joined with `+` | `neck` |
-| `levels` | pyramid indices, e.g. `0,1`, or `all` | all |
-| `fusion` | `concat`, `mean` (equal channels only), `single` | `mean` |
+| `source` | `backbone`, `neck`, `head_cls`, `head_reg` (the final tower features, i.e. the predictors' input), `head_cls@I` / `head_reg@I` (the I-th stacked conv), or several joined with `+` | the default's (`head_cls`) |
+| `levels` | pyramid indices, e.g. `0,1`, or `all` | the source's natural reading, see below |
+| `fusion` | `concat`, `mean` (equal channels only), `single` | the source's natural reading |
 | `level_norm` | `l2` (each level unit length before fusing, so no level dominates by magnitude), `none` | `l2` |
 | `out_stride` | grid stride in model px | 8 |
-| `projection` | `none`, `center`, `pca` (center and PCA come from a profile, see below) | `none` |
+| `projection` | `none`, `center`, `pca` (from a profile, or fitted through `POST /fit`) | `none` |
+| `dim` (per request only) | PCA width, at most what was fitted | every fitted axis |
 | `dtype` | `int8` (qgis_annotations reads int8 only), `float16`, `float32` | `int8` |
 
 **Default with no profile and no `--sim-*` flag:**
@@ -177,6 +178,62 @@ So:
 - **Stride.** 8 is the default: stride 4 gains at most 0.015 for 4 times the grid size.
 
 Run the suggest tool for every new model rather than relying on these numbers.
+
+**A source is read its own natural way** when levels and fusion are not named, by a flag
+and by a request alike (`features.natural_reading`): a head source is its finest level
+alone, the neck the mean of its levels, the backbone its levels side by side, joined
+sources the finest level of each side by side. Before this, a `--sim-*` flag built on the
+neck's reading whatever the source, so `--sim-source head_cls` on its own silently meant
+*the mean of all four levels* instead of the finest one. The start-up log now prints the
+spec the flags give.
+
+### Features per request: `offers`, `/describe`, `features`, `/fit`
+
+What the service starts with (a profile, the flags, or the default) is still what
+`/health` describes and what a plain `/embed` answers with: a client that knows nothing
+of this section sees no change. A client that does can read other features off the same
+model, without a restart and without a second instance.
+
+- **`GET /health` → `offers`** (capabilities `feature_options`, `describe`, `fit`):
+  - `sources`: every source this model has, each with its levels' `stride` and
+    `channels` (a head source also `stacked_convs`). A source is listed only if it can
+    be served: a head this code cannot read is simply absent.
+  - `out_strides`: the strides a grid may have; `fusions`, `projections`, `dtype`.
+  - `fits`: the PCAs fitted so far (`features`, `max_dim`, `kept_variance` per width,
+    `origin` `fit` or `profile`); `default`: the spec served to a plain `/embed`.
+- **`POST /describe {"features": {...}}`** answers what those features would be served
+  as, without embedding: `feature_space`, `model_version`, `feature_dim`, `out_stride`,
+  `native_size`, `cells_per_tile`, `bytes_per_tile`. A client records this before it asks
+  for grids. `400` with the reason when they cannot be served.
+- **`POST /embed {"image": ..., "features": {...}}`**: `features` takes `source`,
+  `levels`, `fusion`, `level_norm`, `out_stride`, `projection`, `dim`. Any other field is
+  refused, never ignored. The answer carries its `feature_space`. **Every reading is its
+  own feature space**: grids and trained classes of one never mix with another's.
+- **`POST /fit {"features": ..., "images": [...], "reset", "finish", "replace"}`** fits a
+  PCA for a source from tiles the client sends, i.e. from its own imagery, in batches
+  (512 cells per tile). `finish` fits it once at full width (at most 512 axes) and serves
+  it; **any narrower PCA is its leading axes**, so one fit answers every `dim` an admin
+  tries. Fitting a source again needs `replace` and starts a new feature space.
+  `--similarity-state-dir` (mount a volume) keeps fits over a restart; without it they
+  live in memory.
+
+```bash
+curl -s localhost:8200/similarity/health | jq '.offers.sources[] | {name, levels}'
+curl -s -X POST localhost:8200/similarity/describe -H 'content-type: application/json' \
+    -d '{"features": {"source": "neck", "out_stride": 16}}' | jq
+```
+
+qgis_annotations drives all of this from its admin (*AI services → Tune*): the form is
+built from `offers`, saving records the `/describe` answer, and *Measure on a project*
+fits and scores candidates on that project's own boxes.
+
+`/embed` also answers with a `Server-Timing` header (`decode`, `embed` in ms) and
+`/health` reports the median of recent requests (`timings`), so a slow grid can be told
+apart from a slow client.
+
+A head source no longer runs the whole head: on RTMDet's SepBN heads it is the tower of
+the level asked for and nothing else (`FeatureExtractor._tower`; other heads still go
+through hooks). `test_head_tower_short_cut_equals_the_hooks` holds the two equal.
 
 ### Choosing the settings: `tools/similarity/suggest_api_hyperparameters.py`
 

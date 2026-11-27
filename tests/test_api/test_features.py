@@ -168,3 +168,52 @@ def test_default_spec(tiny_lm: LoadedModel) -> None:
         bbox_head = torch.nn.Conv2d(1, 1, 1)  # no cls predictor to hook
 
     assert default_spec(NoHead()) == FeatureSpec()  # neck mean
+
+
+def test_head_tower_short_cut_equals_the_hooks(
+    tiny_lm: LoadedModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A head source read straight off its tower is what the hooks capture."""
+    inputs = batch_inputs(tiny_lm.model, [random_tile(256, 320)])
+    parts = parse_source('head_cls+head_reg+head_cls@0+head_reg@-1')
+    extractor = FeatureExtractor(tiny_lm.model)
+    assert extractor._tower(('head_cls', None)) is not None, 'the short cut applies here'
+    with torch.inference_mode():
+        fast = extractor.capture(inputs, parts)
+        monkeypatch.setattr(FeatureExtractor, '_tower', lambda self, part: None)
+        hooked = extractor.capture(inputs, parts)
+    for key in ('head_cls', 'head_reg', 'head_cls@0', 'head_reg@-1'):
+        assert len(fast[key]) == len(hooked[key]) == 3
+        for a, b in zip(fast[key], hooked[key], strict=True):
+            torch.testing.assert_close(a, b)
+
+
+def test_capture_skips_the_levels_nobody_asked_for(tiny_lm: LoadedModel) -> None:
+    inputs = batch_inputs(tiny_lm.model, [random_tile(128, 128)])
+    with torch.inference_mode():
+        maps = FeatureExtractor(tiny_lm.model).capture(inputs, [('head_cls', None)], (0,))
+    assert maps['head_cls'][0] is not None
+    assert maps['head_cls'][1] is None and maps['head_cls'][2] is None
+    spec = FeatureSpec(source='head_cls', fusion='single', levels=(0,))
+    assert fuse(maps, spec, (128, 128)).shape == (1, 96, 16, 16)
+    with pytest.raises(RuntimeError, match='not captured'):
+        fuse(maps, spec.replace(levels=(1,)), (128, 128))
+
+
+def test_spec_dim_and_sliced_projection() -> None:
+    plain = FeatureSpec()
+    assert 'dim' not in plain.to_dict(), 'a spec from before the field hashes as it did'
+    assert spec_digest(plain, None) == spec_digest(FeatureSpec.from_dict(plain.to_dict()), None)
+    wide = FeatureSpec(projection='pca', dim=64)
+    assert wide.to_dict()['dim'] == 64 and wide.tag().endswith('-pca64')
+    assert wide.base() == plain
+    with pytest.raises(ValueError, match='needs projection=pca'):
+        FeatureSpec(dim=64)
+    rng = np.random.default_rng(1)
+    full = Projector.fit(rng.normal(size=(500, 40)), 'pca')
+    part = full.sliced(8)
+    assert part.out_dim == 8 and np.array_equal(part.components, full.components[:8])
+    assert part.digest() != full.digest() and full.sliced(40) is full
+    kept = full.kept([8, 40])
+    assert 0 < kept[8] < kept[40] == 1.0
+    assert full.centring().kind == 'center'

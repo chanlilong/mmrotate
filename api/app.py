@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 from . import detector, similarity
 from .docs import install_offline_docs
-from .features import FeatureSpec, default_spec
+from .features import FeatureSpec, default_spec, natural_reading
 from .model import LoadedModel, load
 from .profile import load_profile
 from .settings import Settings
@@ -67,11 +67,19 @@ def build_services(
             spec, projector, meta = load_profile(settings.similarity_profile)
             log.info('similarity profile %s: %s', settings.similarity_profile, spec.tag())
         elif overrides:
-            spec = FeatureSpec()  # --sim-* flags build on the base spec (neck, mean, all levels)
+            # --sim-* flags override the default for *their* source. They used to build on
+            # the neck's spec whatever the source, so `--sim-source head_cls` alone meant
+            # the mean of all four levels rather than the finest one.
+            spec = default_spec(lm.model)
+            source = str(overrides.get('source') or spec.source)
+            if source != spec.source:
+                spec = FeatureSpec(source=source, **natural_reading(source))
         else:
             spec = default_spec(lm.model)
             log.info('similarity: no profile, serving the default %s', spec.tag())
         spec = spec.with_overrides(overrides)
+        if overrides:
+            log.info('similarity: --sim-* flags give %s', spec.tag())
         sim = similarity.SimilarityService(
             lm,
             spec,
@@ -83,6 +91,7 @@ def build_services(
             model_version=settings.model_version if det is None else None,
             feature_space=settings.feature_space,
             profile_meta=meta,
+            state_dir=settings.similarity_state_dir,
         )
     return det, sim
 
