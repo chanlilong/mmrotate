@@ -550,6 +550,31 @@ class SimilarityService:
             self._catalog = out
             return out
 
+    def model_info(self) -> dict:
+        """What kind of network this is: its parts, and a ViT's patch if it has one.
+
+        A ViT makes one token per patch, far fewer positions than a CNN's finest
+        level; a client that explains the ingest scale to an admin needs to know.
+        """
+        model = self.lm.model
+        out: dict = {}
+        for name, attr in (('backbone', 'backbone'), ('neck', 'neck'), ('head', 'bbox_head')):
+            part = getattr(model, attr, None)
+            out[name] = type(part).__name__ if part is not None else None
+        patch = None
+        backbone = getattr(model, 'backbone', None)
+        if backbone is not None:
+            for mod_name, mod in backbone.named_modules():
+                if mod_name.split('.')[-1] == 'patch_embed':
+                    size = getattr(mod, 'patch_size', None)
+                    if isinstance(size, (tuple, list)):
+                        size = size[0]
+                    if isinstance(size, int) and size > 1:
+                        patch = size
+                        break
+        out['patch_size'] = patch
+        return out
+
     def out_strides(self) -> list[int]:
         """Strides a grid may have: powers of two the input divides by, within the pyramid."""
         strides = [lv['stride'] for src in self.catalog() for lv in src['levels']]
@@ -581,6 +606,7 @@ class SimilarityService:
                     }
                 )
         return {
+            'model': self.model_info(),
             'sources': self.catalog(),
             'fusions': list(FUSIONS),
             'out_strides': self.out_strides(),

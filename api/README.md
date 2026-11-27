@@ -199,6 +199,9 @@ model, without a restart and without a second instance.
     `channels` (a head source also `stacked_convs`). A source is listed only if it can
     be served: a head this code cannot read is simply absent.
   - `out_strides`: the strides a grid may have; `fusions`, `projections`, `dtype`.
+  - `model`: the backbone, neck and head types, and `patch_size` for a ViT (its tokens are
+    one per patch, far fewer positions than a CNN's finest level: a client uses this to
+    explain the scale a model is fed at).
   - `fits`: the PCAs fitted so far (`features`, `max_dim`, `kept_variance` per width,
     `origin` `fit` or `profile`); `default`: the spec served to a plain `/embed`.
 - **`POST /describe {"features": {...}}`** answers what those features would be served

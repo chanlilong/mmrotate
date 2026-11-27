@@ -237,6 +237,9 @@ def test_health_says_what_else_is_offered(tiny_client: TestClient) -> None:
     assert offers['out_strides'] == [8, 16, 32]
     assert offers['default']['source'] == 'head_cls' and offers['fits'] == []
     assert offers['projections'] == ['none', 'center', 'pca']
+    # what kind of network it is: a client explains the ingest scale from this
+    assert offers['model']['head'] and offers['model']['backbone']
+    assert offers['model']['patch_size'] is None, 'a CNN backbone has no patch'
 
 
 def test_embed_reads_other_features_when_asked(tiny_client: TestClient) -> None:
