@@ -3,3 +3,6 @@
 fastapi
 uvicorn
 httpx
+# Histogram equalisation of tiles (mmrotate/datasets/transforms/hist_equalize, --image-norm).
+# Optional: without it the same mapping runs on numpy, ~30x slower.
+numba
