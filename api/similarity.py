@@ -41,7 +41,7 @@ from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from . import tiling
-from .codec import BadImageError, decode_png
+from .codec import BadImageError, decode_image
 from .features import (
     FUSIONS,
     PROJECTIONS,
@@ -823,9 +823,10 @@ class SimilarityService:
 
 
 # --------------------------------------------------------------------------- router
-def _decode(image: str) -> np.ndarray:
+def _decode(images: list[str], svc: SimilarityService) -> list[np.ndarray]:
+    """Base64 tiles -> uint8 BGR tiles, normalised by the model's ``--image-norm``."""
     try:
-        return decode_png(image)
+        return svc.lm.image_norm.prepare([decode_image(image) for image in images])
     except BadImageError as e:
         raise HTTPException(400, detail=str(e)) from e
 
@@ -876,7 +877,7 @@ def make_router(get_service: Callable[[], SimilarityService]) -> APIRouter:
         svc = get_service()
         t0 = time.perf_counter()
         variant = variant_of(svc, req.features)
-        tile = _decode(req.image)
+        tile = _decode([req.image], svc)[0]
         t1 = time.perf_counter()
         h, w = tile.shape[:2]
         if max(h, w) > variant.tile_size:
@@ -917,7 +918,7 @@ def make_router(get_service: Callable[[], SimilarityService]) -> APIRouter:
     )
     def fit(req: FitRequest) -> FitStatus:
         svc = get_service()
-        tiles = [_decode(image) for image in req.images]
+        tiles = _decode(req.images, svc)
         try:
             return svc.fit(
                 req.features, tiles, reset=req.reset, finish=req.finish, replace=req.replace

@@ -17,7 +17,8 @@ from pydantic import BaseModel, Field
 from mmrotate.structures.bbox import rbox2qbox
 
 from . import tiling
-from .codec import BadImageError, decode_png
+from .codec import BadImageError, decode_image
+from .imaging import ImageNorm
 from .model import LoadedModel
 
 log = logging.getLogger('api')
@@ -255,21 +256,30 @@ class DetectorService:
         return results
 
     def self_test(self) -> None:
-        """Two grey tiles (one full, one short) through ``detect``; raises on a broken setup."""
+        """Two grey tiles (one full, one short) and, unless ``--image-norm none``, a random
+        16-bit tile through ``--image-norm`` and ``detect``; raises on a broken setup."""
         full = np.full((self.tile_size, self.tile_size, 3), 114, np.uint8)
         short = np.full((max(32, self.tile_size // 3), self.tile_size, 3), 114, np.uint8)
-        out = self.detect([full, short], score_thr=0.99)
-        if len(out) != 2:
-            raise RuntimeError(f'detector self-test: {len(out)} results for 2 tiles')
+        tiles = [full, short]
+        if self.lm.image_norm.mode != 'none':
+            rng = np.random.default_rng(0)
+            tiles.append(rng.integers(0, 4096, (self.tile_size, self.tile_size, 3), np.uint16))
+        tiles = self.lm.image_norm.prepare(tiles)
+        if any(t.dtype != np.uint8 for t in tiles):
+            raise RuntimeError('detector self-test: --image-norm left a tile that is not uint8')
+        out = self.detect(tiles, score_thr=0.99)
+        if len(out) != len(tiles):
+            raise RuntimeError(f'detector self-test: {len(out)} results for {len(tiles)} tiles')
         log.info('detector self-test passed (tile %d)', self.tile_size)
 
 
 # --------------------------------------------------------------------------- router
-def _decode_all(images: list[str], max_side: int) -> list[np.ndarray]:
+def _decode_all(images: list[str], max_side: int, norm: ImageNorm) -> list[np.ndarray]:
+    """Base64 tiles -> uint8 BGR tiles: decoded, size-checked, then normalised as one batch."""
     out = []
     for k, data in enumerate(images):
         try:
-            img = decode_png(data)
+            img = decode_image(data)
         except BadImageError as e:
             raise HTTPException(400, detail=f'images[{k}]: {e}') from e
         if max(img.shape[:2]) > max_side:
@@ -278,7 +288,10 @@ def _decode_all(images: list[str], max_side: int) -> list[np.ndarray]:
                 detail=f'images[{k}] is {img.shape[1]}x{img.shape[0]}, over max_side_px {max_side}',
             )
         out.append(img)
-    return out
+    try:
+        return norm.prepare(out)
+    except BadImageError as e:
+        raise HTTPException(400, detail=f'images: {e}') from e
 
 
 def make_router(get_service: Callable[[], DetectorService]) -> APIRouter:
@@ -305,7 +318,7 @@ def make_router(get_service: Callable[[], DetectorService]) -> APIRouter:
             raise HTTPException(
                 400, detail=f'{len(req.images)} tiles, over max_batch {svc.max_batch}'
             )
-        images = _decode_all(req.images, svc.max_side_px)
+        images = _decode_all(req.images, svc.max_side_px, svc.lm.image_norm)
         try:
             results = svc.detect(images, req.score_thr, req.nms_iou, req.class_agnostic)
         except Exception as e:  # noqa: BLE001 - report the model's failure to the client

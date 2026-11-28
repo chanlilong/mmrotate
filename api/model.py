@@ -25,7 +25,7 @@ from torch import nn
 from mmrotate.registry import DATASETS, MODELS
 from mmrotate.utils import register_all_modules
 
-from . import tiling
+from . import imaging, tiling
 
 log = logging.getLogger('api')
 
@@ -139,6 +139,7 @@ class LoadedModel:
     pad_mode: str
     pad_divisor: int
     pipeline: Compose
+    image_norm: imaging.ImageNorm = field(default_factory=imaging.ImageNorm)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
@@ -166,7 +167,10 @@ class LoadedModel:
         return img
 
     def collate(self, images: list[np.ndarray]) -> dict:
-        """BGR uint8 windows -> the ``test_step`` input dict (pipeline + pseudo_collate)."""
+        """BGR uint8 windows -> the ``test_step`` input dict (pipeline + pseudo_collate).
+
+        The windows come from :meth:`imaging.ImageNorm.prepare`, so they are uint8 already.
+        """
         samples = [
             # scale_factor 1: no Resize in the pipeline (a config Resize overwrites it)
             self.pipeline({'img': im, 'img_id': i, 'img_path': '', 'scale_factor': (1.0, 1.0)})
@@ -231,6 +235,7 @@ def load(
     input_size: tuple[int, int] | None = None,
     resize_mode: str = 'none',
     pad_mode: str = 'square',
+    image_norm: str = 'auto',
 ) -> LoadedModel:
     """Load the model and derive and validate the image-size settings.
 
@@ -255,6 +260,8 @@ def load(
         )
     init_default_scope(cfg.get('default_scope', 'mmrotate'))
     pipeline = Compose(tiling.inference_pipeline_cfg(cfg, resize_mode))
+    norm = imaging.resolve_image_norm(cfg, image_norm)
+    backend = imaging.warm_up()
     lm = LoadedModel(
         cfg=cfg,
         model=model,
@@ -271,6 +278,7 @@ def load(
         pad_mode=pad_mode,
         pad_divisor=divisor,
         pipeline=pipeline,
+        image_norm=norm,
     )
     log.info(
         'model %s: %d classes, input %dx%d (%s), resize_mode=%s, pad_mode=%s, device=%s',
@@ -283,4 +291,5 @@ def load(
         pad_mode,
         device,
     )
+    log.info('image-norm %s; histogram equalisation on %s', norm.describe(), backend)
     return lm

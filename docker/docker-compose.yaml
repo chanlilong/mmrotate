@@ -56,6 +56,7 @@ services:
       # MMROTATE_API_SIMILARITY_PROFILE: /model/similarity_profile.npz
       # MMROTATE_API_SIMILARITY_STATE_DIR: /state   # keep PCAs fitted through POST /fit (mount a volume there)
       # MMROTATE_API_INPUT_SIZE: "1024"             # default: from the config's test pipeline
+      # MMROTATE_API_IMAGE_NORM: equalize           # auto (default) | equalize | none: histogram equalisation of tiles
       # MMROTATE_API_DETECTOR_TILE_SIZE: "2048"     # bigger tiles run as windows inside
       # MMROTATE_API_SERVICES: detector             # or similarity; default both
       # MMROTATE_API_PRECISION: fp16

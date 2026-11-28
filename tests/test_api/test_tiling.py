@@ -70,6 +70,28 @@ def test_inference_pipeline_drops_resize_in_none_mode() -> None:
     assert 'scale_factor' in pack['meta_keys']
 
 
+def test_inference_pipeline_ignores_custom_steps() -> None:
+    """A fork's own loader (reads files, equalises, ...) and augmentations never get in."""
+    pipe = [
+        {'type': 'ForkHistEqLoader', 'bit_depth': 16},
+        {'type': 'SomeCustomAugment', 'prob': 0.5},
+        {'type': 'mmdet.Resize', 'scale': (800, 800), 'keep_ratio': True},
+        {'type': 'mmdet.Pad', 'size': (800, 800)},
+        ANN,
+        {'type': 'CustomPack', 'meta_keys': ('img_id',)},
+    ]
+    kinds = [s['type'] for s in tiling.inference_pipeline_cfg(_cfg(pipe), 'none')]
+    assert kinds == ['mmdet.LoadImageFromNDArray', 'mmdet.PackDetInputs']
+    kinds = [s['type'] for s in tiling.inference_pipeline_cfg(_cfg(pipe), 'config')]
+    assert kinds == [
+        'mmdet.LoadImageFromNDArray',
+        'mmdet.Resize',
+        'mmdet.Pad',
+        'mmdet.PackDetInputs',
+    ]
+    assert tiling.detect_input_size(_cfg(pipe))[0] == (800, 800)
+
+
 def test_resize_mode_none_never_upsamples(tiny_lm: object) -> None:
     """A small tile reaches the network at its own size (padded, not enlarged)."""
     small = np.zeros((300, 200, 3), np.uint8)

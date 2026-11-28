@@ -85,6 +85,59 @@ Nothing assumes SODA-A's 800 px.
 | `--max-batch`, `--max-side-px` | 8, 2 × tile | Tiles per `/detect` request; the largest tile side accepted. |
 | `--precision` | `fp32` | `fp16` / `bf16` autocast. |
 
+## Image input: any dtype, any band count, the config's pipeline ignored
+
+What the qgis_annotations server sends today:
+
+- Every `/detect`, `/embed` and `/fit` tile is an **8-bit, 3-channel RGB PNG**.
+- Each band is stretched linearly between the image's 2nd and 98th percentiles.
+- Nodata and padding are 0.
+- A single band is repeated into R, G and B; a multi-band image sends its first three bands.
+
+The service doesn't rely on that. Each tile goes through three steps before the model:
+
+1. **Decode** (`api/codec.py`): any image cv2 reads, in its own dtype, so 16-bit PNG/TIFF
+   keeps its 16 bits. Band counts are made three channels the way the qgis server does it:
+   - grey: repeated into all three;
+   - grey + alpha: the grey channel, repeated;
+   - RGBA: alpha dropped;
+   - more than four bands: the first three.
+
+   A transparent pixel becomes 0.
+2. **Normalise** (`api/imaging.py`, `--image-norm`): the whole tile, before it's cut into
+   windows, so every window and both services see the same mapping. The result is the uint8
+   BGR that `DetDataPreprocessor` expects.
+3. **A fixed pipeline**: `mmdet.LoadImageFromNDArray`, then `mmdet.PackDetInputs`.
+   - Nothing is copied from the config's test pipeline, apart from its standard `Resize`/`Pad`
+     under `--resize-mode config`.
+   - So a config with custom steps loads anyway: a loader that reads 16-bit rasters or
+     equalises histograms, extra augmentations, annotation steps.
+   - The test pipeline is still *read* for the input size (`Pad.size`, `Resize.scale`).
+
+| `--image-norm` | uint8 tile | other dtype (uint16, float, ...) |
+|---|---|---|
+| `auto` (default) | as `equalize` when a pipeline in the config has a histogram-equalising step, else untouched | equalised to uint8 |
+| `equalize` | histogram-equalised | equalised to uint8 |
+| `none` | untouched | refused (HTTP 400) |
+
+`auto` looks for a step whose type matches `hist` or `equalise`/`equalize`, in any pipeline of
+the config (train, val or test, inside dataset wrappers too). It doesn't match mmdet's random
+`Equalize` augmentation. A model trained with equalisation therefore sees equalised tiles at
+serve time without a flag. `GET /` and the start-up log say which mode was chosen and why.
+
+The equalisation is `HistEqualizeToUint8` / `equalize_to_uint8`
+(`mmrotate/datasets/transforms/hist_equalize/`). It's the same transform a training config
+uses, so training and serving match:
+
+- one histogram over all bands (a joint CDF), so a grey pixel stays grey;
+- pixels that are 0 in every band (nodata, padding) are left out of it and stay 0;
+- exact bins for integer types of at most 16 bits, 65536 bins between the valid min and max
+  otherwise.
+
+It runs on numba (8 × 1024² × 3 tiles: 6 ms for uint8, 17 ms for uint16 on 32 threads). The
+kernels compile at start-up. Without numba it falls back to numpy, which gives the same result
+about 30× slower.
+
 ## Similarity features
 
 The reference C-RADIOv4 service embeds a ViT's last layer: L2, then PCA to 128-d, then L2
@@ -351,7 +404,8 @@ Both build their URLs as `base + '/health'`.
 |---|---|
 | `api/app.py` | `create_app`: load, build the services, self-test, mount routers and offline docs |
 | `api/model.py` | config + checkpoint loading, class check, ndarray pipeline, GPU lock, NMS override |
-| `api/tiling.py` | input-size detection and validation, windows, padding |
+| `api/tiling.py` | input-size detection and validation, the fixed inference pipeline, windows, padding |
+| `api/codec.py`, `api/imaging.py` | tile decoding (any dtype or band count) and `--image-norm` |
 | `api/detector.py` | `/health`, `/detect` |
 | `api/similarity.py` | `/health`, `/embed` |
 | `api/features.py` | feature sources, fusion, projection, quantisation |

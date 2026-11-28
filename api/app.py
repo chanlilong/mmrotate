@@ -43,6 +43,8 @@ class ServiceIndex(BaseModel):
     classes: list[str]
     input_size: list[int]
     input_size_source: str
+    image_norm: str = Field(description='equalize | passthrough | none (see --image-norm)')
+    image_norm_source: str
     services: list[ServiceInfo]
 
 
@@ -112,6 +114,7 @@ def create_app(settings: Settings, lm: LoadedModel | None = None) -> FastAPI:
             input_size=settings.input_size,
             resize_mode=settings.resize_mode,
             pad_mode=settings.pad_mode,
+            image_norm=settings.image_norm,
         )
     det, sim = build_services(settings, lm)
     if settings.self_test:
@@ -170,6 +173,8 @@ def create_app(settings: Settings, lm: LoadedModel | None = None) -> FastAPI:
             classes=lm.classes,
             input_size=list(lm.input_size),
             input_size_source=lm.input_size_source,
+            image_norm=lm.image_norm.mode,
+            image_norm_source=lm.image_norm.source,
             services=services,
         )
 

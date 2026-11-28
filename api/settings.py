@@ -103,6 +103,7 @@ class Settings:
     input_size: tuple[int, int] | None = None
     resize_mode: str = 'none'
     pad_mode: str = 'square'
+    image_norm: str = 'auto'
     detector_tile_size: int | None = None
     similarity_tile_size: int | None = None
     patch_overlap: int = 128
@@ -128,6 +129,10 @@ class Settings:
             raise ValueError(f'--resize-mode must be none or config, got {self.resize_mode!r}')
         if self.pad_mode not in ('square', 'divisor'):
             raise ValueError(f'--pad-mode must be square or divisor, got {self.pad_mode!r}')
+        if self.image_norm not in ('auto', 'equalize', 'none'):
+            raise ValueError(
+                f'--image-norm must be auto, equalize or none, got {self.image_norm!r}'
+            )
         if self.precision not in ('fp32', 'fp16', 'bf16'):
             raise ValueError(f'--precision must be fp32, fp16 or bf16, got {self.precision!r}')
         if self.patch_overlap < 0:
@@ -234,6 +239,17 @@ def build_parser() -> argparse.ArgumentParser:
         help='refuse tiles with a larger side; default: 2 x the tile size',
     )
 
+    g = p.add_argument_group('image input')
+    g.add_argument(
+        '--image-norm',
+        default=env('image_norm', 'auto'),
+        choices=['auto', 'equalize', 'none'],
+        help='what a tile becomes before the model. equalize: histogram-equalise every tile '
+        'to uint8 (models trained on equalised imagery); none: uint8 tiles only, others are '
+        'refused; auto: equalize when a pipeline in the config has a histogram-equalising '
+        'step, else uint8 tiles untouched and other dtypes (16-bit, ...) equalised',
+    )
+
     g = p.add_argument_group('similarity')
     g.add_argument(
         '--similarity-gsd',
@@ -307,6 +323,7 @@ def settings_from_args(argv: Sequence[str] | None = None) -> Settings:
         input_size=parse_size(a.input_size),
         resize_mode=a.resize_mode,
         pad_mode=a.pad_mode,
+        image_norm=a.image_norm,
         detector_tile_size=opt_int(a.detector_tile_size),
         similarity_tile_size=opt_int(a.similarity_tile_size),
         patch_overlap=int(a.patch_overlap),

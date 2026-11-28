@@ -17,10 +17,7 @@ from mmengine.config import Config, ConfigDict
 
 DEFAULT_INPUT_SIZE = 1024
 
-# Pipeline steps that only deal with annotations; never part of inference.
-_ANNOTATION_STEPS = ('LoadAnnotations', 'LoadPanopticAnnotations', 'ConvertBoxType')
 _RESIZE_STEPS = ('Resize', 'RResize', 'FixShapeResize', 'RandomResize')
-_LOAD_STEPS = ('LoadImageFromFile', 'LoadPatchFromNDArray', 'LoadImageFromNDArray')
 
 
 def _kind(step: dict) -> str:
@@ -71,43 +68,29 @@ def detect_input_size(cfg: Config) -> tuple[tuple[int, int], str]:
     return (DEFAULT_INPUT_SIZE, DEFAULT_INPUT_SIZE), f'default {DEFAULT_INPUT_SIZE}'
 
 
-def inference_pipeline_cfg(cfg: Config, resize_mode: str = 'none') -> list[dict]:
-    """The test pipeline adapted to in-memory tiles.
+INFERENCE_META_KEYS = ('img_id', 'img_path', 'ori_shape', 'img_shape', 'scale_factor')
 
-    ``LoadImageFromFile`` becomes ``mmdet.LoadImageFromNDArray`` and annotation steps are
-    dropped. With ``resize_mode='none'`` the ``Resize``/``Pad`` steps are dropped too: the
-    service pads tiles itself and never rescales them (a keep-ratio ``Resize`` would silently
-    enlarge a short or small tile and change its GSD). ``'config'`` keeps them.
+
+def inference_pipeline_cfg(cfg: Config, resize_mode: str = 'none') -> list[dict]:
+    """The pipeline the service runs on in-memory tiles, built from scratch.
+
+    The pipeline is ``mmdet.LoadImageFromNDArray``, then ``mmdet.PackDetInputs``. Nothing else
+    is copied from the config's test pipeline, so a config whose pipeline has custom steps loads
+    anyway. Such steps include a loader that reads files itself (16-bit rasters, histogram
+    equalisation, ...), augmentations and annotation steps.
+
+    - Tiles reach the pipeline already decoded and as uint8 (see :mod:`api.imaging`).
+    - With ``resize_mode='config'``, the config's standard ``Resize``/``Pad`` steps are kept
+      between the two, for models trained on resized whole images.
+    - With ``'none'``, they are not: the service pads tiles itself and never rescales them.
+      A keep-ratio ``Resize`` would silently enlarge a short tile and change its GSD.
     """
-    out: list[dict] = []
-    has_load = False
-    for step in test_pipeline_cfg(cfg):
-        step = copy.deepcopy(dict(step))
-        kind = _kind(step)
-        if kind in _ANNOTATION_STEPS:
-            continue
-        if kind in _LOAD_STEPS:
-            out.append({'type': 'mmdet.LoadImageFromNDArray'})
-            has_load = True
-            continue
-        if resize_mode == 'none' and (kind in _RESIZE_STEPS or kind == 'Pad'):
-            continue
-        out.append(step)
-    if not has_load:
-        out.insert(0, {'type': 'mmdet.LoadImageFromNDArray'})
-    if not any(_kind(s) == 'PackDetInputs' for s in out):
-        out.append(
-            {
-                'type': 'mmdet.PackDetInputs',
-                'meta_keys': ('img_id', 'img_path', 'ori_shape', 'img_shape', 'scale_factor'),
-            }
-        )
-    for step in out:
-        if _kind(step) == 'PackDetInputs' and step.get('meta_keys') is not None:
-            keys = tuple(k for k in step['meta_keys'] if k != 'instances')
-            if 'scale_factor' not in keys:
-                keys += ('scale_factor',)  # needed to map boxes back from a Resize
-            step['meta_keys'] = keys
+    out: list[dict] = [{'type': 'mmdet.LoadImageFromNDArray'}]
+    if resize_mode == 'config':
+        for step in test_pipeline_cfg(cfg):
+            if _kind(step) in _RESIZE_STEPS or _kind(step) == 'Pad':
+                out.append(copy.deepcopy(dict(step)))
+    out.append({'type': 'mmdet.PackDetInputs', 'meta_keys': INFERENCE_META_KEYS})
     return [ConfigDict(s) for s in out]
 
 
