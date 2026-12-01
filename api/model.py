@@ -25,7 +25,7 @@ from torch import nn
 from mmrotate.registry import DATASETS, MODELS
 from mmrotate.utils import register_all_modules
 
-from . import tiling
+from . import imaging, tiling
 
 log = logging.getLogger('api')
 
@@ -139,6 +139,8 @@ class LoadedModel:
     pad_mode: str
     pad_divisor: int
     pipeline: Compose
+    image_norm: imaging.ImageNorm = field(default_factory=imaging.ImageNorm)
+    runtime: str = 'pytorch'  # pytorch | tensorrt (api/trt.py)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
@@ -152,7 +154,8 @@ class LoadedModel:
     @contextlib.contextmanager
     def autocast(self) -> Iterator[None]:
         dev = torch.device(self.device)
-        if self.precision == 'fp32' or dev.type != 'cuda':
+        # a TensorRT engine has its precision built in; its post-processing stays fp32
+        if self.runtime != 'pytorch' or self.precision == 'fp32' or dev.type != 'cuda':
             yield
             return
         dtype = torch.float16 if self.precision == 'fp16' else torch.bfloat16
@@ -166,7 +169,10 @@ class LoadedModel:
         return img
 
     def collate(self, images: list[np.ndarray]) -> dict:
-        """BGR uint8 windows -> the ``test_step`` input dict (pipeline + pseudo_collate)."""
+        """BGR uint8 windows -> the ``test_step`` input dict (pipeline + pseudo_collate).
+
+        The windows come from :meth:`imaging.ImageNorm.prepare`, so they are uint8 already.
+        """
         samples = [
             # scale_factor 1: no Resize in the pipeline (a config Resize overwrites it)
             self.pipeline({'img': im, 'img_id': i, 'img_path': '', 'scale_factor': (1.0, 1.0)})
@@ -221,6 +227,78 @@ class LoadedModel:
         return None if value is None else float(value)
 
 
+def assemble(
+    cfg: Config,
+    model: nn.Module,
+    classes: list[str],
+    *,
+    config_path: str,
+    weights_path: str,
+    digest: str,
+    model_name: str,
+    device: str,
+    precision: str,
+    input_size: tuple[int, int] | None = None,
+    input_size_source: str | None = None,
+    resize_mode: str = 'none',
+    pad_mode: str = 'square',
+    image_norm: str = 'auto',
+    runtime: str = 'pytorch',
+) -> LoadedModel:
+    """Derive and validate the image-size settings and the pipeline of a built model.
+
+    Shared by :func:`load` (config + checkpoint) and :func:`api.trt.load_tensorrt`.
+    """
+    model.dataset_meta = {'classes': tuple(classes)}
+    if input_size is None:
+        input_size, source = tiling.detect_input_size(cfg)
+    else:
+        source = input_size_source or 'flag'
+    divisor = tiling.pad_size_divisor(cfg)
+    for side, what in ((input_size[0], 'input width'), (input_size[1], 'input height')):
+        tiling.check_divisible(
+            side, divisor, what, "the data preprocessor's pad_size_divisor; set --input-size"
+        )
+    init_default_scope(cfg.get('default_scope', 'mmrotate'))
+    pipeline = Compose(tiling.inference_pipeline_cfg(cfg, resize_mode))
+    norm = imaging.resolve_image_norm(cfg, image_norm)
+    backend = imaging.warm_up()
+    lm = LoadedModel(
+        cfg=cfg,
+        model=model,
+        classes=classes,
+        config_path=config_path,
+        weights_path=weights_path,
+        weights_digest=digest,
+        model_name=model_name,
+        device=device,
+        precision=precision,
+        input_size=input_size,
+        input_size_source=source,
+        resize_mode=resize_mode,
+        pad_mode=pad_mode,
+        pad_divisor=divisor,
+        pipeline=pipeline,
+        image_norm=norm,
+        runtime=runtime,
+    )
+    log.info(
+        'model %s (%s, %s): %d classes, input %dx%d (%s), resize_mode=%s, pad_mode=%s, device=%s',
+        lm.model_name,
+        runtime,
+        precision,
+        len(classes),
+        input_size[0],
+        input_size[1],
+        source,
+        resize_mode,
+        pad_mode,
+        device,
+    )
+    log.info('image-norm %s; histogram equalisation on %s', norm.describe(), backend)
+    return lm
+
+
 def load(
     config: str,
     weights: str | None,
@@ -231,6 +309,7 @@ def load(
     input_size: tuple[int, int] | None = None,
     resize_mode: str = 'none',
     pad_mode: str = 'square',
+    image_norm: str = 'auto',
 ) -> LoadedModel:
     """Load the model and derive and validate the image-size settings.
 
@@ -242,45 +321,18 @@ def load(
     cfg = Config.fromfile(config)
     model, meta = build_model(cfg, weights, device)
     classes = resolve_classes(model, cfg, meta)
-    model.dataset_meta = {'classes': tuple(classes)}
-
-    if input_size is None:
-        input_size, source = tiling.detect_input_size(cfg)
-    else:
-        source = 'flag'
-    divisor = tiling.pad_size_divisor(cfg)
-    for side, what in ((input_size[0], 'input width'), (input_size[1], 'input height')):
-        tiling.check_divisible(
-            side, divisor, what, "the data preprocessor's pad_size_divisor; set --input-size"
-        )
-    init_default_scope(cfg.get('default_scope', 'mmrotate'))
-    pipeline = Compose(tiling.inference_pipeline_cfg(cfg, resize_mode))
-    lm = LoadedModel(
-        cfg=cfg,
-        model=model,
-        classes=classes,
+    return assemble(
+        cfg,
+        model,
+        classes,
         config_path=str(config),
         weights_path=str(weights or ''),
-        weights_digest=weights_digest(weights) if weights else 'random',
+        digest=weights_digest(weights) if weights else 'random',
         model_name=model_name or Path(config).stem,
         device=device,
         precision=precision,
         input_size=input_size,
-        input_size_source=source,
         resize_mode=resize_mode,
         pad_mode=pad_mode,
-        pad_divisor=divisor,
-        pipeline=pipeline,
+        image_norm=image_norm,
     )
-    log.info(
-        'model %s: %d classes, input %dx%d (%s), resize_mode=%s, pad_mode=%s, device=%s',
-        lm.model_name,
-        len(classes),
-        input_size[0],
-        input_size[1],
-        source,
-        resize_mode,
-        pad_mode,
-        device,
-    )
-    return lm

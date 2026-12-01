@@ -211,3 +211,211 @@ def test_real_sources(
     svc.self_test()
     out = svc.embed_unit(soda_patches[0][0][:256, :512])
     assert out.shape[:2] == (32, 64)
+
+
+# ----------------------------------------------------------------- features per request
+def _embed(client: TestClient, tile: np.ndarray, features: dict | None = None) -> dict:
+    body: dict = {'image': encode_png(tile)}
+    if features is not None:
+        body['features'] = features
+    r = client.post('/embed', json=body)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_health_says_what_else_is_offered(tiny_client: TestClient) -> None:
+    h = tiny_client.get('/health').json()
+    assert {'feature_options', 'describe', 'fit'} <= set(h['capabilities'])
+    offers = h['offers']
+    by_name = {s['name']: s for s in offers['sources']}
+    assert set(by_name) == {'backbone', 'neck', 'head_cls', 'head_reg'}
+    # every level with what a grid of it costs: stride and channels
+    assert [lv['stride'] for lv in by_name['neck']['levels']] == [8, 16, 32]
+    assert [lv['channels'] for lv in by_name['head_cls']['levels']] == [96, 96, 96]
+    assert [lv['channels'] for lv in by_name['backbone']['levels']] == [96, 192, 384]
+    assert by_name['head_cls']['stacked_convs'] == 2
+    assert offers['out_strides'] == [8, 16, 32]
+    assert offers['default']['source'] == 'head_cls' and offers['fits'] == []
+    assert offers['projections'] == ['none', 'center', 'pca']
+    # what kind of network it is: a client explains the ingest scale from this
+    assert offers['model']['head'] and offers['model']['backbone']
+    assert offers['model']['patch_size'] is None, 'a CNN backbone has no patch'
+
+
+def test_embed_reads_other_features_when_asked(tiny_client: TestClient) -> None:
+    tile = random_tile(96, 160)
+    plain = _embed(tiny_client, tile)
+    health = tiny_client.get('/health').json()
+    assert plain['feature_space'] == health['feature_space'], 'no features = the default'
+    # naming the default's own features is the default too
+    same = _embed(tiny_client, tile, {'source': 'head_cls', 'levels': [0], 'fusion': 'single'})
+    assert same['feature_space'] == plain['feature_space'] and same['data'] == plain['data']
+
+    neck = _embed(tiny_client, tile, {'source': 'neck'})
+    assert (neck['height'], neck['width'], neck['dim']) == (12, 20, 96)
+    assert neck['feature_space'] != plain['feature_space'] and neck['data'] != plain['data']
+    backbone = _embed(tiny_client, tile, {'source': 'backbone'})
+    assert backbone['dim'] == 96 + 192 + 384, 'its levels side by side'
+    coarse = _embed(tiny_client, tile, {'source': 'head_cls', 'out_stride': 16})
+    assert (coarse['height'], coarse['width'], coarse['stride']) == (6, 10, 16)
+    both = _embed(tiny_client, tile, {'source': 'head_cls+head_reg'})
+    assert both['dim'] == 192
+    spaces = {plain['feature_space'], neck['feature_space'], backbone['feature_space']}
+    assert len(spaces | {coarse['feature_space'], both['feature_space']}) == 5
+    for out in (neck, backbone, coarse, both):
+        norms = np.linalg.norm(decode_grid(out), axis=-1)
+        assert 0.9 < norms.min() and norms.max() < 1.1
+
+
+def test_describe_is_the_embed_without_the_embedding(tiny_client: TestClient) -> None:
+    default = tiny_client.post('/describe', json={}).json()
+    health = tiny_client.get('/health').json()
+    assert default['is_default'] and default['feature_space'] == health['feature_space']
+    assert default['cells_per_tile'] == 128 * 128
+    assert default['bytes_per_tile'] == 128 * 128 * 96
+    features = {'source': 'neck', 'fusion': 'concat', 'out_stride': 16}
+    told = tiny_client.post('/describe', json={'features': features}).json()
+    got = _embed(tiny_client, random_tile(64, 64), features)
+    assert not told['is_default']
+    assert told['feature_space'] == got['feature_space']
+    assert (told['feature_dim'], told['out_stride']) == (got['dim'], got['stride']) == (288, 16)
+    assert told['features']['levels'] is None and told['features']['fusion'] == 'concat'
+
+
+@pytest.mark.parametrize(
+    ('features', 'why'),
+    [
+        ({'source': 'transformer'}, 'unknown feature source'),
+        ({'tap': 'neck'}, 'unknown feature option'),
+        ({'source': 'neck', 'levels': [7]}, 'out of range'),
+        ({'source': 'backbone', 'fusion': 'mean'}, 'equal channels'),
+        ({'source': 'neck', 'out_stride': 48}, 'not a multiple'),
+        ({'source': 'neck', 'projection': 'pca', 'dim': 16}, 'no PCA is fitted'),
+        ({'source': 'neck', 'dim': 16}, 'needs projection=pca'),
+    ],
+)
+def test_features_it_cannot_serve_are_refused_with_the_reason(
+    tiny_client: TestClient, features: dict, why: str
+) -> None:
+    for path in ('/describe', '/embed'):
+        body = {'features': features, 'image': encode_png(random_tile(32, 32))}
+        r = tiny_client.post(path, json=body)
+        assert r.status_code == 400, (path, r.text)
+        assert why in r.json()['detail'], r.json()['detail']
+
+
+def test_a_pca_is_fitted_from_the_clients_tiles_and_served_at_any_width(
+    tiny_lm: LoadedModel, tmp_path: Path
+) -> None:
+    settings = _settings(
+        tiny_lm, services=('similarity',), similarity_state_dir=str(tmp_path), self_test=False
+    )
+    client = TestClient(create_app(settings, lm=tiny_lm))
+    neck = {'source': 'neck', 'fusion': 'concat'}
+    tiles = [encode_png(random_tile(256, 256, seed=i)) for i in range(3)]
+    # gathered in batches; too little is said, not fitted
+    few = client.post('/fit', json={'features': neck, 'images': tiles[:1], 'finish': True})
+    assert few.status_code == 400 and 'needs at least' in few.json()['detail']
+    got = client.post('/fit', json={'features': neck, 'images': tiles[:2], 'reset': True})
+    assert got.status_code == 200, got.text
+    assert not got.json()['fitted'] and got.json()['n_images'] == 2
+    done = client.post('/fit', json={'features': neck, 'images': tiles[2:], 'finish': True})
+    assert done.status_code == 200, done.text
+    fit = done.json()
+    assert fit['fitted'] and fit['n_images'] == 3 and fit['max_dim'] == 288
+    assert fit['n_vectors'] == 3 * 512
+    assert 0 < fit['kept_variance']['16'] < fit['kept_variance']['64'] <= 1
+
+    listed = client.get('/health').json()['offers']['fits']
+    assert [f['key'] for f in listed] == [fit['key']] and listed[0]['origin'] == 'fit'
+    assert client.get('/health').json()['offers']['fits_persist']
+
+    tile = random_tile(64, 64, seed=9)
+    wide = _embed(client, tile, {**neck, 'projection': 'pca', 'dim': 32})
+    narrow = _embed(client, tile, {**neck, 'projection': 'pca', 'dim': 8})
+    centred = _embed(client, tile, {**neck, 'projection': 'center'})
+    assert (wide['dim'], narrow['dim'], centred['dim']) == (32, 8, 288)
+    assert len({wide['feature_space'], narrow['feature_space'], centred['feature_space']}) == 3
+    # the narrow one is the wide one's leading axes (then made unit length again)
+    w, n = decode_grid(wide), decode_grid(narrow)
+    lead = w[..., :8] / np.linalg.norm(w[..., :8], axis=-1, keepdims=True)
+    assert np.abs(lead - n).max() < 0.05
+    over = client.post('/describe', json={'features': {**neck, 'projection': 'pca', 'dim': 400}})
+    assert over.status_code == 400 and 'wider than the fitted PCA' in over.json()['detail']
+
+    # fitting it again is a new feature space: only when meant
+    again = client.post('/fit', json={'features': neck, 'images': tiles, 'finish': True})
+    assert again.status_code == 400 and 'already' in again.json()['detail']
+    meant = client.post(
+        '/fit',
+        json={
+            'features': neck,
+            'images': tiles[:2],
+            'reset': True,
+            'finish': True,
+            'replace': True,
+        },
+    )
+    assert meant.status_code == 200 and meant.json()['digest'] != fit['digest']
+    refit = _embed(client, tile, {**neck, 'projection': 'pca', 'dim': 32})
+    assert refit['feature_space'] != wide['feature_space']
+
+    # the state directory carries it over a restart, in the same space
+    reborn = TestClient(create_app(settings, lm=tiny_lm))
+    kept = reborn.get('/health').json()['offers']['fits']
+    assert [f['digest'] for f in kept] == [meant.json()['digest']]
+    after = _embed(reborn, tile, {**neck, 'projection': 'pca', 'dim': 32})
+    assert after['feature_space'] == refit['feature_space'] and after['data'] == refit['data']
+
+
+def test_a_profile_serves_its_source_at_narrower_widths(
+    tiny_lm: LoadedModel, tmp_path: Path
+) -> None:
+    rng = np.random.default_rng(0)
+    proj = Projector.fit(rng.normal(size=(400, 288)), 'pca', dim=32)
+    spec = FeatureSpec(fusion='concat', projection='pca')
+    path = save_profile(tmp_path / 'p.npz', spec, proj, {})
+    settings = _settings(
+        tiny_lm, services=('similarity',), similarity_profile=str(path), self_test=False
+    )
+    client = TestClient(create_app(settings, lm=tiny_lm))
+    h = client.get('/health').json()
+    assert h['feature_dim'] == 32 and h['offers']['fits'][0]['origin'] == 'profile'
+    narrow = client.post('/describe', json={'features': {'dim': 8}}).json()
+    assert narrow['feature_dim'] == 8 and narrow['feature_space'] != h['feature_space']
+    off = client.post('/describe', json={'features': {'projection': 'none'}}).json()
+    assert off['feature_dim'] == 288 and off['features']['projector'] is None
+
+
+def test_sim_flags_read_their_own_source_its_natural_way(tiny_lm: LoadedModel) -> None:
+    """``--sim-source head_cls`` used to mean the mean of every level (the neck's reading)."""
+
+    def spec_of(**sim: object) -> FeatureSpec:
+        settings = _settings(
+            tiny_lm, services=('similarity',), sim=SimilarityOverrides(**sim), self_test=False
+        )
+        return build_services(settings, tiny_lm)[1].spec  # type: ignore[union-attr]
+
+    head = spec_of(source='head_reg')
+    assert (head.source, head.fusion, head.levels) == ('head_reg', 'single', (0,))
+    neck = spec_of(source='neck')
+    assert (neck.fusion, neck.levels) == ('mean', None)
+    backbone = spec_of(source='backbone')
+    assert (backbone.fusion, backbone.levels) == ('concat', None)
+    # a flag that names no source changes only what it names
+    coarse = spec_of(out_stride=16)
+    assert (coarse.source, coarse.fusion, coarse.levels, coarse.out_stride) == (
+        'head_cls',
+        'single',
+        (0,),
+        16,
+    )
+    explicit = spec_of(source='head_cls', fusion='concat', levels='all')
+    assert (explicit.fusion, explicit.levels) == ('concat', None)
+
+
+def test_embed_reports_its_timing(tiny_client: TestClient) -> None:
+    r = tiny_client.post('/embed', json={'image': encode_png(random_tile(64, 64))})
+    assert 'embed;dur=' in r.headers['Server-Timing']
+    timings = tiny_client.get('/health').json()['timings']
+    assert timings['embed_requests'] >= 1 and timings['embed_ms_median'] > 0

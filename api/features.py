@@ -72,6 +72,9 @@ class FeatureSpec:
     projection: str = 'none'
     l2_before_projection: bool = True
     dtype: str = 'int8'
+    #: PCA width asked for; None = every axis the fitted projection kept. Left out of
+    #: ``to_dict`` when None, so a spec from before the field hashes as it always did.
+    dim: int | None = None
 
     def __post_init__(self) -> None:
         parse_source(self.source)
@@ -85,6 +88,12 @@ class FeatureSpec:
             raise ValueError(f'dtype must be one of {DTYPES}, got {self.dtype!r}')
         if self.out_stride < 1:
             raise ValueError('out_stride must be >= 1')
+        if self.dim is not None:
+            if self.projection != 'pca':
+                raise ValueError('dim is the PCA width: it needs projection=pca')
+            if int(self.dim) < 2:
+                raise ValueError('dim must be >= 2')
+            object.__setattr__(self, 'dim', int(self.dim))
         if self.levels is not None:
             object.__setattr__(self, 'levels', tuple(int(v) for v in self.levels))
 
@@ -95,7 +104,13 @@ class FeatureSpec:
     def to_dict(self) -> dict:
         d = asdict(self)
         d['levels'] = None if self.levels is None else list(self.levels)
+        if d['dim'] is None:
+            del d['dim']
         return d
+
+    def base(self) -> FeatureSpec:
+        """The same features before any projection: what a PCA is fitted on."""
+        return replace(self, projection='none', dim=None, dtype='int8')
 
     @classmethod
     def from_dict(cls, d: dict) -> FeatureSpec:
@@ -116,6 +131,8 @@ class FeatureSpec:
         src = self.source.replace('+', '_').replace('@', 'c')
         lv = 'Lall' if self.levels is None else 'L' + ''.join(str(v) for v in self.levels)
         proj = '' if self.projection == 'none' else f'-{self.projection}'
+        if self.dim is not None:
+            proj += str(self.dim)
         return f'{src}-{self.fusion}-{lv}-s{self.out_stride}{proj}'
 
     def replace(self, **kwargs: object) -> FeatureSpec:
@@ -135,6 +152,25 @@ def default_spec(model: nn.Module) -> FeatureSpec:
     except ValueError:
         return FeatureSpec()
     return FeatureSpec(source='head_cls', fusion='single', levels=(0,))
+
+
+def natural_reading(source: str) -> dict:
+    """The levels and fusion a source is read with when nothing names them.
+
+    A head source: its finest level alone (what measured best on every model). The neck:
+    the mean of its levels (they share a width). The backbone: its levels side by side
+    (their widths differ, so there is no mean). Joined sources: the finest level of each,
+    side by side.
+    """
+    parts = parse_source(source)
+    if len(parts) > 1:
+        return {'levels': (0,), 'fusion': 'concat'}
+    name = parts[0][0]
+    if name.startswith('head'):
+        return {'levels': (0,), 'fusion': 'single'}
+    if name == 'neck':
+        return {'levels': None, 'fusion': 'mean'}
+    return {'levels': None, 'fusion': 'concat'}
 
 
 # --------------------------------------------------------------------------- capture
@@ -204,8 +240,41 @@ class FeatureExtractor:
             raise ValueError(f'{kind}_convs has {depth} layers; @{idx} is out of range')
         return [(towers[idx], None)], False
 
-    def capture(self, inputs: Tensor, parts: Iterable[Part]) -> dict[str, list[Tensor]]:
-        """Per-level feature maps ``[B, C, h, w]`` for every requested part."""
+    def _tower(self, part: Part) -> list[list[nn.Module]] | None:
+        """Per-level modules that turn a neck map into ``part``'s map, or None.
+
+        The shape RTMDet's SepBN heads have (a tower of convs per level, a predictor per
+        level): then a head source is ``tower(neck[level])`` and nothing else of the head
+        has to run -- not the other branch, not the levels nobody asked for. Any other
+        head goes through the hooks below, which run the whole of it.
+        """
+        head = getattr(self.model, 'bbox_head', None)
+        kind = 'cls' if part[0] == 'head_cls' else 'reg'
+        towers = getattr(head, f'{kind}_convs', None)
+        if not isinstance(towers, nn.ModuleList) or not len(towers):
+            return None
+        if not all(isinstance(t, nn.ModuleList) for t in towers):
+            return None
+        depth = len(towers[0])
+        idx = part[1]
+        if idx is None:
+            return [list(tower) for tower in towers]
+        if not -depth <= idx < depth:
+            raise ValueError(f'{kind}_convs has {depth} layers per level; @{idx} is out')
+        upto = idx % depth + 1
+        return [list(tower)[:upto] for tower in towers]
+
+    def capture(
+        self,
+        inputs: Tensor,
+        parts: Iterable[Part],
+        levels: Sequence[int] | None = None,
+    ) -> dict[str, list[Tensor | None]]:
+        """Per-level feature maps ``[B, C, h, w]`` for every requested part.
+
+        ``levels`` (indices, negatives allowed) lets a head source skip the levels the
+        spec does not use: their place in the list is None.
+        """
         parts = list(dict.fromkeys(parts))
         names = {p[0] for p in parts}
         model = self.model
@@ -221,6 +290,26 @@ class FeatureExtractor:
         neck = _as_list(feats)
         if 'neck' in names:
             out['neck'] = neck
+        if not head_parts:
+            return out
+
+        wanted = None if levels is None else {lv % len(neck) for lv in levels}
+        hooked = []
+        for part in head_parts:
+            towers = self._tower(part)
+            if towers is None or len(towers) != len(neck):
+                hooked.append(part)
+                continue
+            maps: list[Tensor | None] = []
+            for lvl, x in enumerate(neck):
+                if wanted is not None and lvl not in wanted:
+                    maps.append(None)
+                    continue
+                for layer in towers[lvl]:
+                    x = layer(x)
+                maps.append(x)
+            out[part_key(part)] = maps
+        head_parts = hooked
         if not head_parts:
             return out
 
@@ -265,17 +354,23 @@ class FeatureExtractor:
         return out
 
 
-def select_levels(maps: Sequence[Tensor], levels: Sequence[int] | None) -> list[Tensor]:
+def select_levels(maps: Sequence[Tensor | None], levels: Sequence[int] | None) -> list[Tensor]:
     if levels is None:
-        return list(maps)
-    n = len(maps)
-    for lv in levels:
-        if not -n <= lv < n:
-            raise ValueError(f'level {lv} out of range: the source has {n} levels')
-    return [maps[lv] for lv in levels]
+        picked = list(maps)
+    else:
+        n = len(maps)
+        for lv in levels:
+            if not -n <= lv < n:
+                raise ValueError(f'level {lv} out of range: the source has {n} levels')
+        picked = [maps[lv] for lv in levels]
+    if any(m is None for m in picked):
+        raise RuntimeError('a level the spec uses was not captured')
+    return picked  # type: ignore[return-value]
 
 
-def fuse(captured: dict[str, list[Tensor]], spec: FeatureSpec, input_hw: tuple[int, int]) -> Tensor:
+def fuse(
+    captured: dict[str, list[Tensor | None]], spec: FeatureSpec, input_hw: tuple[int, int]
+) -> Tensor:
     """Captured maps -> one ``[B, D, ceil(H/s), ceil(W/s)]`` float map at ``spec.out_stride``."""
     H, W = input_hw
     s = spec.out_stride
@@ -370,6 +465,36 @@ class Projector:
                 x = x / torch.sqrt(var + 1e-12)
         return x
 
+    def sliced(self, dim: int | None) -> Projector:
+        """The first ``dim`` axes of a fitted PCA (its own digest: another space).
+
+        A PCA is fitted once at full width; every narrower one is its leading axes, so
+        one fit serves any width an admin asks for.
+        """
+        if self.components is None or dim is None or dim >= self.components.shape[0]:
+            return self
+        if dim < 1:
+            raise ValueError('dim must be >= 1')
+        ev = self.explained_variance
+        return Projector(
+            mean=self.mean,
+            components=self.components[:dim],
+            explained_variance=None if ev is None else ev[:dim],
+            whiten=self.whiten,
+        )
+
+    def centring(self) -> Projector:
+        """The mean of a fitted PCA alone (``projection=center``)."""
+        return Projector(mean=self.mean)
+
+    def kept(self, dims: Sequence[int]) -> dict[int, float]:
+        """Share of the variance the first ``dim`` axes keep, for each of ``dims``."""
+        ev = self.explained_variance
+        if ev is None or not len(ev) or float(ev.sum()) <= 0:
+            return {}
+        total = float(ev.sum())
+        return {int(d): round(float(ev[: int(d)].sum()) / total, 4) for d in dims}
+
     def digest(self) -> str:
         h = hashlib.blake2b(digest_size=4)
         h.update(np.ascontiguousarray(self.mean, np.float32).tobytes())
@@ -449,3 +574,8 @@ def spec_digest(spec: FeatureSpec, projector: Projector | None, extra: dict | No
     if extra:
         h.update(json.dumps(extra, sort_keys=True).encode())
     return h.hexdigest()
+
+
+def base_key(spec: FeatureSpec, extra: dict | None = None) -> str:
+    """What a fitted projection belongs to: the features before it, and the input."""
+    return spec_digest(spec.base(), None, extra)

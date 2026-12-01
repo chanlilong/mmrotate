@@ -15,6 +15,10 @@ at the root (`/health`, `/detect` or `/embed`), and the bare `http://<host>:8200
 address. `GET /` lists what an instance serves. Swagger UI is at `/docs` and ReDoc at
 `/redoc`. Both are **served from `api/static`**, so they work on an airgapped network.
 
+The detector can also run as a **TensorRT engine** converted with `tools/tensorrt/convert.py`
+(`python -m api --tensorrt DEPLOY_DIR`). Such an instance serves the detector only; see
+[Serving a TensorRT engine](#serving-a-tensorrt-engine).
+
 ## Quick start
 
 You need the training config and the checkpoint, nothing else: the backbone's pretrained
@@ -48,6 +52,84 @@ service) before listening. A config and checkpoint that don't fit therefore fail
 `docker run`, not on an annotator's click. The class list comes from the checkpoint's
 `meta.dataset_meta` (else the config, else the dataset class) and must match the head's
 `num_classes`.
+
+## Serving a TensorRT engine
+
+A TensorRT engine runs the same detector faster: 1.2-1.7x end to end against PyTorch fp16 AMP on
+an RTX PRO 6000 Blackwell, at the same mAP for fp16 engines (`docs/en/user_guides/TENSORRT.md`,
+Results). The REST API serves one directly, and `/detect` answers in the same form as with the
+PyTorch model. Only the backbone, neck and head forward run in the engine. Decoding, score
+filtering and rotated NMS are the head's own torch code (`TRTSingleStageDetector`).
+
+**Detector only.** The engine returns detections, not the backbone, neck or head features that
+`/embed` reads, so a `--tensorrt` instance has no similarity service. If annotators also need
+similarity, run a second, PyTorch instance with `--services similarity` on another port.
+
+### 1. Convert, check, serve
+
+Inside the repo image (`docker/Dockerfile`, 2026.11.23 or later has both TensorRT and the API
+packages), **on the GPU model that will serve it** (or see step 3):
+
+```bash
+CONFIG=work_dirs/soda_dinov3/<run>/<run>.yaml
+CKPT=work_dirs/soda_dinov3/<run>/epoch_6.pth
+
+# a. Convert: writes work_dirs/trt/<run>_fp16/{end2end.engine,trt_meta.json,deploy_cfg.py}
+python tools/tensorrt/convert.py $CONFIG $CKPT --out-dir work_dirs/trt/<run>_fp16 \
+    --precision fp16 --batch-size 8
+
+# b. Check the mAP against tools/test.py $CONFIG $CKPT (optional, but do it once per model)
+python tools/tensorrt/test_trt.py work_dirs/trt/<run>_fp16
+
+# c. Serve
+python -m api --tensorrt work_dirs/trt/<run>_fp16 --gsd 0.5
+```
+
+`--tensorrt` takes the deploy directory (or its `deploy_cfg.py`) and **replaces `--config` and
+`--weights`**. `deploy_cfg.py` is the training config with only `model` swapped. The test
+pipeline, data preprocessor, class names and `--image-norm auto` therefore work as with the
+checkpoint. If `--config` / `--weights` (or their environment forms) are set as well, they are
+ignored with a warning.
+
+Docker compose has a service for it, `mmrotate-api-trt` (profile `api-trt`), with the deploy
+directory as `MODEL_DIR`:
+
+```bash
+MODEL_DIR=/path/to/work_dirs/trt/<run>_fp16 GSD_M=0.5 MODEL_NAME=soda-convnext \
+    docker compose -f docker/docker-compose.yaml --profile api-trt up -d mmrotate-api-trt
+```
+
+Register it in the qgis_annotations admin like any detector: kind **fixed classes**, address
+`http://<host>:8200` or `http://<host>:8200/detector`.
+
+### 2. What the engine fixes, and the flags that follow from it
+
+| | With `--tensorrt` |
+|---|---|
+| Services | `detector` (the default). `--services similarity` is refused at start-up. |
+| Input size | The engine's static input (`convert.py --input-shape`, by default the test pipeline's size), not the config's. A larger `--input-size` is refused; a smaller one only warns, because windows are padded to the engine size anyway. |
+| `--detector-tile-size` | Works as before: tiles larger than the input size run as overlapping windows of the engine size. |
+| Batch | The engine has a static batch (`convert.py --batch-size`); a `/detect` request's windows run in chunks of it, the last one padded. Set `--max-batch` to a multiple of it (the start-up log warns otherwise). With the default `--max-batch 8`, convert with `--batch-size 8` (or 4, 2, 1). |
+| Precision | Fixed at conversion (`fp16`, `int8`, `fp8`, ...). `--precision` is ignored with a warning. `/health` and `GET /` report the engine's. |
+| `--pad-mode divisor` | No speed gain (warned): the engine always runs at its full size. |
+| `--device` | Must be a CUDA device. |
+| `model_version` | `<model name>@<digest of end2end.engine>`, so a TensorRT and a PyTorch instance of one checkpoint report different versions. The default model name is `<config name>-trt-<precision>`; `--model-name` overrides it. |
+| `/health`, `GET /` | Also report `runtime: tensorrt` (`pytorch` otherwise). `weights_path` is the engine file. |
+
+### 3. The engine must match the serving machine
+
+An engine loads only with the TensorRT version it was built with, and only on the GPU
+architecture it was built for. `trt_meta.json` records both, and start-up logs them and warns on a
+mismatch before TensorRT refuses the engine. To serve on another GPU than the conversion one
+(TENSORRT.md, *Running on other GPUs*):
+
+- convert with `--keep-onnx` and rebuild the engine on the serving GPU with
+  `python tools/tensorrt/build_engine.py <dir> --out-dir <dir>_<gpu>`. That needs no checkpoint
+  or dataset. Then serve `<dir>_<gpu>`; or
+- convert with `--hardware-compat ampere+` (one engine for every Ampere or newer GPU, somewhat
+  slower on the newest ones), or `same-cc` (GPUs of the build GPU's compute capability).
+
+The deploy directory can be copied as a whole: paths in `deploy_cfg.py` are relative to it.
 
 ## GSD: feeding the model the scale it was trained at
 
@@ -83,7 +165,60 @@ Nothing assumes SODA-A's 800 px.
 | `--detector-tile-size` | input size | `native_size` in the detector's `/health`, i.e. the tile the client sends. A larger tile is cut into overlapping windows of the input size (`--patch-overlap`, 128 px); their boxes are merged with the model's own rotated NMS at the request's `nms_iou`. This cuts HTTP round trips on big GPUs. |
 | `--similarity-tile-size` | input size | `native_size` of the similarity service (px at `gsd_m`, snapped to `out_stride`). Larger tiles run as windows whose core cells are stitched on the stride grid. |
 | `--max-batch`, `--max-side-px` | 8, 2 × tile | Tiles per `/detect` request; the largest tile side accepted. |
-| `--precision` | `fp32` | `fp16` / `bf16` autocast. |
+| `--precision` | `fp32` | `fp16` / `bf16` autocast (ignored with `--tensorrt`). |
+
+## Image input: any dtype, any band count, the config's pipeline ignored
+
+What the qgis_annotations server sends today:
+
+- Every `/detect`, `/embed` and `/fit` tile is an **8-bit, 3-channel RGB PNG**.
+- Each band is stretched linearly between the image's 2nd and 98th percentiles.
+- Nodata and padding are 0.
+- A single band is repeated into R, G and B; a multi-band image sends its first three bands.
+
+The service doesn't rely on that. Each tile goes through three steps before the model:
+
+1. **Decode** (`api/codec.py`): any image cv2 reads, in its own dtype, so 16-bit PNG/TIFF
+   keeps its 16 bits. Band counts are made three channels the way the qgis server does it:
+   - grey: repeated into all three;
+   - grey + alpha: the grey channel, repeated;
+   - RGBA: alpha dropped;
+   - more than four bands: the first three.
+
+   A transparent pixel becomes 0.
+2. **Normalise** (`api/imaging.py`, `--image-norm`): the whole tile, before it's cut into
+   windows, so every window and both services see the same mapping. The result is the uint8
+   BGR that `DetDataPreprocessor` expects.
+3. **A fixed pipeline**: `mmdet.LoadImageFromNDArray`, then `mmdet.PackDetInputs`.
+   - Nothing is copied from the config's test pipeline, apart from its standard `Resize`/`Pad`
+     under `--resize-mode config`.
+   - So a config with custom steps loads anyway: a loader that reads 16-bit rasters or
+     equalises histograms, extra augmentations, annotation steps.
+   - The test pipeline is still *read* for the input size (`Pad.size`, `Resize.scale`).
+
+| `--image-norm` | uint8 tile | other dtype (uint16, float, ...) |
+|---|---|---|
+| `auto` (default) | as `equalize` when a pipeline in the config has a histogram-equalising step, else untouched | equalised to uint8 |
+| `equalize` | histogram-equalised | equalised to uint8 |
+| `none` | untouched | refused (HTTP 400) |
+
+`auto` looks for a step whose type matches `hist` or `equalise`/`equalize`, in any pipeline of
+the config (train, val or test, inside dataset wrappers too). It doesn't match mmdet's random
+`Equalize` augmentation. A model trained with equalisation therefore sees equalised tiles at
+serve time without a flag. `GET /` and the start-up log say which mode was chosen and why.
+
+The equalisation is `HistEqualizeToUint8` / `equalize_to_uint8`
+(`mmrotate/datasets/transforms/hist_equalize/`). It's the same transform a training config
+uses, so training and serving match:
+
+- one histogram over all bands (a joint CDF), so a grey pixel stays grey;
+- pixels that are 0 in every band (nodata, padding) are left out of it and stay 0;
+- exact bins for integer types of at most 16 bits, 65536 bins between the valid min and max
+  otherwise.
+
+It runs on numba (8 × 1024² × 3 tiles: 6 ms for uint8, 17 ms for uint16 on 32 threads). The
+kernels compile at start-up. Without numba it falls back to numpy, which gives the same result
+about 30× slower.
 
 ## Similarity features
 
@@ -97,14 +232,15 @@ again, then int8. A detector has more to offer:
 
 `FeatureSpec` (`api/features.py`) covers all of these:
 
-| Option (`--sim-*` flag) | Values | Base (with `--sim-*` flags) |
+| Option (`--sim-*` flag) | Values | When not given |
 |---|---|---|
-| `source` | `backbone`, `neck`, `head_cls`, `head_reg` (the final tower features, i.e. the predictors' input), `head_cls@I` / `head_reg@I` (the I-th stacked conv), or several joined with `+` | `neck` |
-| `levels` | pyramid indices, e.g. `0,1`, or `all` | all |
-| `fusion` | `concat`, `mean` (equal channels only), `single` | `mean` |
+| `source` | `backbone`, `neck`, `head_cls`, `head_reg` (the final tower features, i.e. the predictors' input), `head_cls@I` / `head_reg@I` (the I-th stacked conv), or several joined with `+` | the default's (`head_cls`) |
+| `levels` | pyramid indices, e.g. `0,1`, or `all` | the source's natural reading, see below |
+| `fusion` | `concat`, `mean` (equal channels only), `single` | the source's natural reading |
 | `level_norm` | `l2` (each level unit length before fusing, so no level dominates by magnitude), `none` | `l2` |
 | `out_stride` | grid stride in model px | 8 |
-| `projection` | `none`, `center`, `pca` (center and PCA come from a profile, see below) | `none` |
+| `projection` | `none`, `center`, `pca` (from a profile, or fitted through `POST /fit`) | `none` |
+| `dim` (per request only) | PCA width, at most what was fitted | every fitted axis |
 | `dtype` | `int8` (qgis_annotations reads int8 only), `float16`, `float32` | `int8` |
 
 **Default with no profile and no `--sim-*` flag:**
@@ -177,6 +313,65 @@ So:
 - **Stride.** 8 is the default: stride 4 gains at most 0.015 for 4 times the grid size.
 
 Run the suggest tool for every new model rather than relying on these numbers.
+
+**A source is read its own natural way** when levels and fusion are not named, by a flag
+and by a request alike (`features.natural_reading`): a head source is its finest level
+alone, the neck the mean of its levels, the backbone its levels side by side, joined
+sources the finest level of each side by side. Before this, a `--sim-*` flag built on the
+neck's reading whatever the source, so `--sim-source head_cls` on its own silently meant
+*the mean of all four levels* instead of the finest one. The start-up log now prints the
+spec the flags give.
+
+### Features per request: `offers`, `/describe`, `features`, `/fit`
+
+What the service starts with (a profile, the flags, or the default) is still what
+`/health` describes and what a plain `/embed` answers with: a client that knows nothing
+of this section sees no change. A client that does can read other features off the same
+model, without a restart and without a second instance.
+
+- **`GET /health` → `offers`** (capabilities `feature_options`, `describe`, `fit`):
+  - `sources`: every source this model has, each with its levels' `stride` and
+    `channels` (a head source also `stacked_convs`). A source is listed only if it can
+    be served: a head this code cannot read is simply absent.
+  - `out_strides`: the strides a grid may have; `fusions`, `projections`, `dtype`.
+  - `model`: the backbone, neck and head types, and `patch_size` for a ViT (its tokens are
+    one per patch, far fewer positions than a CNN's finest level: a client uses this to
+    explain the scale a model is fed at).
+  - `fits`: the PCAs fitted so far (`features`, `max_dim`, `kept_variance` per width,
+    `origin` `fit` or `profile`); `default`: the spec served to a plain `/embed`.
+- **`POST /describe {"features": {...}}`** answers what those features would be served
+  as, without embedding: `feature_space`, `model_version`, `feature_dim`, `out_stride`,
+  `native_size`, `cells_per_tile`, `bytes_per_tile`. A client records this before it asks
+  for grids. `400` with the reason when they cannot be served.
+- **`POST /embed {"image": ..., "features": {...}}`**: `features` takes `source`,
+  `levels`, `fusion`, `level_norm`, `out_stride`, `projection`, `dim`. Any other field is
+  refused, never ignored. The answer carries its `feature_space`. **Every reading is its
+  own feature space**: grids and trained classes of one never mix with another's.
+- **`POST /fit {"features": ..., "images": [...], "reset", "finish", "replace"}`** fits a
+  PCA for a source from tiles the client sends, i.e. from its own imagery, in batches
+  (512 cells per tile). `finish` fits it once at full width (at most 512 axes) and serves
+  it; **any narrower PCA is its leading axes**, so one fit answers every `dim` an admin
+  tries. Fitting a source again needs `replace` and starts a new feature space.
+  `--similarity-state-dir` (mount a volume) keeps fits over a restart; without it they
+  live in memory.
+
+```bash
+curl -s localhost:8200/similarity/health | jq '.offers.sources[] | {name, levels}'
+curl -s -X POST localhost:8200/similarity/describe -H 'content-type: application/json' \
+    -d '{"features": {"source": "neck", "out_stride": 16}}' | jq
+```
+
+qgis_annotations drives all of this from its admin (*AI services → Tune*): the form is
+built from `offers`, saving records the `/describe` answer, and *Measure on a project*
+fits and scores candidates on that project's own boxes.
+
+`/embed` also answers with a `Server-Timing` header (`decode`, `embed` in ms) and
+`/health` reports the median of recent requests (`timings`), so a slow grid can be told
+apart from a slow client.
+
+A head source no longer runs the whole head: on RTMDet's SepBN heads it is the tower of
+the level asked for and nothing else (`FeatureExtractor._tower`; other heads still go
+through hooks). `test_head_tower_short_cut_equals_the_hooks` holds the two equal.
 
 ### Choosing the settings: `tools/similarity/suggest_api_hyperparameters.py`
 
@@ -291,7 +486,9 @@ Both build their URLs as `base + '/health'`.
 |---|---|
 | `api/app.py` | `create_app`: load, build the services, self-test, mount routers and offline docs |
 | `api/model.py` | config + checkpoint loading, class check, ndarray pipeline, GPU lock, NMS override |
-| `api/tiling.py` | input-size detection and validation, windows, padding |
+| `api/trt.py` | `--tensorrt`: loading a TensorRT deploy directory, engine input size and batch checks |
+| `api/tiling.py` | input-size detection and validation, the fixed inference pipeline, windows, padding |
+| `api/codec.py`, `api/imaging.py` | tile decoding (any dtype or band count) and `--image-norm` |
 | `api/detector.py` | `/health`, `/detect` |
 | `api/similarity.py` | `/health`, `/embed` |
 | `api/features.py` | feature sources, fusion, projection, quantisation |
@@ -306,6 +503,8 @@ Tests:
 - CPU tests use a random-init `rotated_rtmdet_tiny` (DOTA, 1024 input).
 - GPU tests use the SODA-A checkpoints in `work_dirs/soda_dinov3` and skip without CUDA or
   without the checkpoint.
+- `test_tensorrt_api.py` converts the tiny model to a small fp32 engine and serves it. It needs
+  CUDA and `tensorrt`.
 
 ```bash
 sbatch --nodelist=hammond api/slurm_run.sbatch \
@@ -333,5 +532,6 @@ ruff check tests/test_api --config tests/test_api/ruff.toml
   with `--pad-mode divisor`, 0.84 for the neck mean;
   `tests/test_api/test_similarity_api.py::test_vitdet_crop_alignment`). The qgis server
   overlaps its tiles by 128 px and keeps each tile's core, which keeps seams mild.
-- **No TensorRT.** The service runs PyTorch; the TensorRT engines (`mmrotate/tensorrt`) cannot
-  return intermediate features. A TRT detector backend is a possible follow-up.
+- **TensorRT: detector only.** `--tensorrt` serves `/detect` from an engine, but the engines
+  (`mmrotate/tensorrt`) return detections only, not the intermediate features of the
+  similarity service. Similarity always runs PyTorch.

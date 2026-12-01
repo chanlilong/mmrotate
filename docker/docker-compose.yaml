@@ -9,6 +9,9 @@
 # tools/similarity/suggest_api_hyperparameters.py). Register in the qgis_annotations admin:
 #   http://<host>:8200/detector    kind "fixed classes"
 #   http://<host>:8200/similarity  kind "Similarity features"
+# A TensorRT engine (docs/en/user_guides/TENSORRT.md) is served detector-only by mmrotate-api-trt,
+# with MODEL_DIR = the deploy directory tools/tensorrt/convert.py wrote:
+#   MODEL_DIR=/path/to/work_dirs/trt/<run>_fp16 GSD_M=0.5 docker compose -f docker/docker-compose.yaml --profile api-trt up -d mmrotate-api-trt
 services:
   mmrotate-dev:
     image: ${IMAGE:-artifactory.project.dso/srsep-docker/voltronix-mmrotate-dev:2026.11.23}
@@ -54,10 +57,51 @@ services:
       MMROTATE_API_MODEL_NAME: ${MODEL_NAME:-mmrotate}
       # MMROTATE_API_SIMILARITY_GSD: "none"         # similarity gsd_m: default the GSD above; a number, or none = native px
       # MMROTATE_API_SIMILARITY_PROFILE: /model/similarity_profile.npz
+      # MMROTATE_API_SIMILARITY_STATE_DIR: /state   # keep PCAs fitted through POST /fit (mount a volume there)
       # MMROTATE_API_INPUT_SIZE: "1024"             # default: from the config's test pipeline
+      # MMROTATE_API_IMAGE_NORM: equalize           # auto (default) | equalize | none: histogram equalisation of tiles
       # MMROTATE_API_DETECTOR_TILE_SIZE: "2048"     # bigger tiles run as windows inside
       # MMROTATE_API_SERVICES: detector             # or similarity; default both
       # MMROTATE_API_PRECISION: fp16
+    volumes:
+      - ..:/mmrotate:ro                             # the code (api/ includes the Swagger assets)
+      - ${MODEL_DIR:-./model}:/model:ro
+    ports:
+      - "${MMROTATE_API_HOST_PORT:-8200}:8200"
+    shm_size: 2g
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8200/', timeout=4)"]
+      interval: 60s
+      timeout: 5s
+      start_period: 600s
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  # Detector only, from a TensorRT deploy directory (end2end.engine, trt_meta.json, deploy_cfg.py).
+  # The engine must be built for this host's GPU and the image's TensorRT (api/README.md).
+  mmrotate-api-trt:
+    profiles: [api-trt]
+    image: ${IMAGE:-artifactory.project.dso/srsep-docker/voltronix-mmrotate-dev:2026.11.23}
+    working_dir: /mmrotate
+    entrypoint: [python, -m, api]
+    environment:
+      PYTHONPATH: /mmrotate
+      HOME: /tmp
+      PYTHONUNBUFFERED: "1"
+      HF_HUB_OFFLINE: "1"
+      NO_ALBUMENTATIONS_UPDATE: "1"
+      MMROTATE_API_TENSORRT: /model                 # the deploy directory
+      MMROTATE_API_GSD: ${GSD_M:-0.5}              # metres/pixel the model was trained at
+      MMROTATE_API_MODEL_NAME: ${MODEL_NAME:-mmrotate-trt}
+      # MMROTATE_API_MAX_BATCH: "8"                 # keep a multiple of the engine batch (convert.py --batch-size)
+      # MMROTATE_API_IMAGE_NORM: equalize           # auto (default) | equalize | none: histogram equalisation of tiles
+      # MMROTATE_API_DETECTOR_TILE_SIZE: "2048"     # bigger tiles run as windows of the engine input size
     volumes:
       - ..:/mmrotate:ro                             # the code (api/ includes the Swagger assets)
       - ${MODEL_DIR:-./model}:/model:ro

@@ -91,11 +91,13 @@ class SimilarityOverrides:
 class Settings:
     """Everything the service needs; see ``python -m api --help`` for the meaning of each."""
 
-    config: str
-    weights: str
+    config: str = ''
+    weights: str = ''
     gsd_m: float | None = None
     similarity_gsd_m: float | Literal['none'] | None = None
-    services: tuple[str, ...] = SERVICES
+    # () = the default: both services, or only the detector for a TensorRT engine
+    services: tuple[str, ...] = ()
+    tensorrt: str | None = None  # deploy directory of tools/tensorrt/convert.py
     device: str = 'cuda:0'
     precision: str = 'fp32'
     model_name: str | None = None
@@ -103,6 +105,7 @@ class Settings:
     input_size: tuple[int, int] | None = None
     resize_mode: str = 'none'
     pad_mode: str = 'square'
+    image_norm: str = 'auto'
     detector_tile_size: int | None = None
     similarity_tile_size: int | None = None
     patch_overlap: int = 128
@@ -110,6 +113,7 @@ class Settings:
     max_side_px: int | None = None
     # similarity
     similarity_profile: str | None = None
+    similarity_state_dir: str | None = None
     sim: SimilarityOverrides = field(default_factory=SimilarityOverrides)
     model_version: str | None = None
     feature_space: str | None = None
@@ -120,13 +124,30 @@ class Settings:
     log_level: str = 'info'
 
     def __post_init__(self) -> None:
+        if not self.services:
+            self.services = ('detector',) if self.tensorrt else SERVICES
         unknown = set(self.services) - set(SERVICES)
-        if unknown or not self.services:
+        if unknown:
             raise ValueError(f'--services must be a subset of {SERVICES}, got {self.services}')
+        if self.tensorrt:
+            if 'similarity' in self.services:
+                raise ValueError(
+                    '--tensorrt serves the detector only: the engine returns detections, not '
+                    'the intermediate features /embed needs. Use --services detector, and a '
+                    'second (PyTorch) instance for similarity'
+                )
+            if not str(self.device).startswith('cuda'):
+                raise ValueError(f'--tensorrt needs a CUDA device, got --device {self.device!r}')
+        elif not self.config:
+            raise ValueError('--config is required (or --tensorrt DEPLOY_DIR)')
         if self.resize_mode not in ('none', 'config'):
             raise ValueError(f'--resize-mode must be none or config, got {self.resize_mode!r}')
         if self.pad_mode not in ('square', 'divisor'):
             raise ValueError(f'--pad-mode must be square or divisor, got {self.pad_mode!r}')
+        if self.image_norm not in ('auto', 'equalize', 'none'):
+            raise ValueError(
+                f'--image-norm must be auto, equalize or none, got {self.image_norm!r}'
+            )
         if self.precision not in ('fp32', 'fp16', 'bf16'):
             raise ValueError(f'--precision must be fp32, fp16 or bf16, got {self.precision!r}')
         if self.patch_overlap < 0:
@@ -167,6 +188,14 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument('--config', default=env('config'), help='mmrotate config (.py or .yaml)')
     g.add_argument('--weights', default=env('weights'), help='checkpoint (.pth)')
     g.add_argument(
+        '--tensorrt',
+        default=env('tensorrt'),
+        metavar='DEPLOY_DIR',
+        help='serve a TensorRT engine instead: the directory tools/tensorrt/convert.py wrote '
+        '(end2end.engine, trt_meta.json, deploy_cfg.py). Replaces --config / --weights; '
+        'detector service only',
+    )
+    g.add_argument(
         '--gsd',
         type=float,
         default=env('gsd'),
@@ -183,8 +212,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g.add_argument(
         '--services',
-        default=env('services', ','.join(SERVICES)),
-        help='comma list of services to enable: detector, similarity',
+        default=env('services'),
+        help='comma list of services to enable: detector, similarity. Default: both, or '
+        'detector with --tensorrt',
     )
 
     g = p.add_argument_group('image size')
@@ -233,6 +263,17 @@ def build_parser() -> argparse.ArgumentParser:
         help='refuse tiles with a larger side; default: 2 x the tile size',
     )
 
+    g = p.add_argument_group('image input')
+    g.add_argument(
+        '--image-norm',
+        default=env('image_norm', 'auto'),
+        choices=['auto', 'equalize', 'none'],
+        help='what a tile becomes before the model. equalize: histogram-equalise every tile '
+        'to uint8 (models trained on equalised imagery); none: uint8 tiles only, others are '
+        'refused; auto: equalize when a pipeline in the config has a histogram-equalising '
+        'step, else uint8 tiles untouched and other dtypes (16-bit, ...) equalised',
+    )
+
     g = p.add_argument_group('similarity')
     g.add_argument(
         '--similarity-gsd',
@@ -244,6 +285,12 @@ def build_parser() -> argparse.ArgumentParser:
         '--similarity-profile',
         default=env('similarity_profile'),
         help='profile .npz written by tools/similarity/suggest_api_hyperparameters.py',
+    )
+    g.add_argument(
+        '--similarity-state-dir',
+        default=env('similarity_state_dir'),
+        help='directory the PCAs fitted through POST /fit are kept in, so they survive a '
+        'restart (mount a volume). Unset: fits live in memory only',
     )
     g.add_argument(
         '--sim-source',
@@ -279,8 +326,11 @@ def build_parser() -> argparse.ArgumentParser:
 def settings_from_args(argv: Sequence[str] | None = None) -> Settings:
     parser = build_parser()
     a = parser.parse_args(argv)
-    if not a.config or not a.weights:
-        parser.error('--config and --weights are required (or MMROTATE_API_CONFIG / _WEIGHTS)')
+    if not a.tensorrt and (not a.config or not a.weights):
+        parser.error(
+            '--config and --weights are required (or MMROTATE_API_CONFIG / _WEIGHTS), '
+            'or --tensorrt DEPLOY_DIR'
+        )
 
     def opt_int(v: object) -> int | None:
         return None if v in (None, '') else int(v)  # type: ignore[arg-type]
@@ -289,23 +339,26 @@ def settings_from_args(argv: Sequence[str] | None = None) -> Settings:
         return None if v in (None, '') else float(v)  # type: ignore[arg-type]
 
     return Settings(
-        config=a.config,
-        weights=a.weights,
+        config=a.config or '',
+        weights=a.weights or '',
         gsd_m=opt_float(a.gsd),
         similarity_gsd_m=parse_gsd(a.similarity_gsd),
-        services=tuple(s.strip() for s in str(a.services).split(',') if s.strip()),
+        services=tuple(s.strip() for s in str(a.services or '').split(',') if s.strip()),
+        tensorrt=a.tensorrt or None,
         device=a.device,
         precision=a.precision,
         model_name=a.model_name,
         input_size=parse_size(a.input_size),
         resize_mode=a.resize_mode,
         pad_mode=a.pad_mode,
+        image_norm=a.image_norm,
         detector_tile_size=opt_int(a.detector_tile_size),
         similarity_tile_size=opt_int(a.similarity_tile_size),
         patch_overlap=int(a.patch_overlap),
         max_batch=int(a.max_batch),
         max_side_px=opt_int(a.max_side_px),
         similarity_profile=a.similarity_profile or None,
+        similarity_state_dir=a.similarity_state_dir or None,
         sim=SimilarityOverrides(
             source=a.sim_source,
             levels=a.sim_levels,
