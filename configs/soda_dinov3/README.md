@@ -65,6 +65,69 @@ in `work_dirs/soda_dinov3/false_alarms.md` and `fppi_recall.png`.
   the head never trained: val mAP was 0 after 2 epochs, with a flat box loss. Single forward and backward passes of
   the two backends agree, so the unit tests don't catch it. `dcfl/layers.py` now defaults to torchvision.
 
+### Why the NWD assigners don't beat DSL
+
+Both NWD assigners rank priors the same way: by NWD between the GT and a 4×-stride box around each prior. They
+differ in what the ranking decides:
+- **NWD-RKA** makes the top 9 the positives.
+- **NWD-DSL-RKA** only adds the top 3 to DSL's candidates, and DSL's cost then picks the positives.
+
+Test numbers below use the dense-safe settings unless noted. Assignment numbers come from the assigner probe on
+each run's own checkpoint (`tools/assigner_tuning/README.md`). *Measured* means from these runs. *Likely* is our
+explanation, not tested directly.
+
+**NWD-RKA is 2.0 mAP behind NWD-DSL-RKA because it picks positives without looking at the predictions.**
+
+| | NWD-RKA | NWD-DSL-RKA |
+|---|---|---|
+| mAP / AP50 / AP75 | 36.5 / 76.0 / 29.8 | 38.5 / 77.9 / 32.9 |
+| large-vehicle / small-vehicle AP | 24.9 / 36.6 | 32.5 / 37.4 |
+| GTs < 8 px with no positive (probe) | 0.0% | 1.1% |
+| mean IoU of the positives' predictions (probe) | 0.732 | 0.799 |
+| FPPI at 70% recall (config test settings) | 2.88 | 1.41 |
+
+- *Measured:* NWD-RKA gives every object positives, but worse ones. Their predictions fit at IoU 0.73, against 0.80.
+  Most of the loss is at AP75 (−3.1) and on large vehicles (−7.6), whose precision drops to 37.5% (55–64% for the
+  other CoMer runs).
+- *Likely: k is the same for every size.* `topk: 9` gives a 6 px car the same 9 positives as a 60 px ship. At P2
+  those 9 priors span about 12 × 12 px, so for tiny objects most positives lie off the object (mean offset 0.39 GT
+  sizes in the probe). In the probe, a smaller `topk` gives cleaner positives (pos IoU 0.710 at 3, 0.631 at 13).
+- *Likely: the ranking ignores shape and angle.* All prior boxes on a level are the same square. Within a level, NWD
+  therefore ranks by centre distance alone, so the top 9 form a compact patch around the GT centre whatever the
+  box's orientation. On an elongated box (large vehicle, median 51 × 11.5 px) the positives cover only the middle,
+  and priors further along the box rank lower, so they are ignored or trained as background. DSL's candidates are
+  the priors inside the rotated box, so they follow its shape. This fits the −7.6 large-vehicle AP; a per-class
+  assignment map would confirm it.
+- *Measured:* the fixed k also costs at test time. NWD-RKA gains +0.9 from the dense-safe settings, against +0.1
+  for DSL. *Likely* cause: each object leaves more high-scoring priors, which fill the per-level `nms_pre` budget in
+  car parks. With the cap raised it is still 2.0 behind, so the cap explains only part of the gap.
+- *Measured:* NWD-DSL-RKA keeps NWD's benefit (no GT left without candidates) without this cost. DSL's cost
+  (predicted IoU, class, centre) and its dynamic k drop the extra candidates unless their predictions fit. The
+  positives' IoU is DSL's (0.799 vs 0.800).
+
+**NWD-DSL-RKA only ties DSL because it changes the assignment of very few objects.**
+- *Measured:* the extra candidates only matter for a GT that contains no prior centre, or loses all of them to
+  neighbours. On the CoMer checkpoints, DSL leaves 0.8% of objects without a positive (6.0% of those under 8 px)
+  and NWD-DSL-RKA 0.2% (1.1%). Over a whole ConvNeXt-T run, DSL left only 0.5% of the under-8 px objects
+  unmatched in every epoch.
+- *Likely:* at stride 4, a typical SODA-A box (mean √(wh) 16.6 px) contains about 17 P2 prior centres. Its 3
+  NWD-nearest priors are among them, so for most objects the candidates, and therefore the positives, are
+  unchanged. NWD-RKA was designed for anchor heads, where IoU with a fixed anchor collapses for tiny boxes. DSL
+  scores the predicted box, so it doesn't have that problem.
+- *Likely:* the rescued objects get weak targets. The extra candidates sit beside the box, so their predictions
+  overlap it poorly, and the QFL soft target is that IoU. The dynamic k (⌊sum of the top-13 IoUs⌋) gives a tiny
+  object about 1 positive either way.
+- *Measured:* the class average dilutes the gain. Large-vehicle AP is +1.3 (+1.5 with the config test settings),
+  only about +0.15 mAP over 9 classes. At the config settings helicopter moves −1.8, a rare class and *likely*
+  noise.
+- *Measured:* the assigner isn't the bottleneck. On CoMer, DSL, NWD-DSL-RKA and DCFL are within 0.3 mAP, and the
+  probe scores DSL and NWD-DSL-RKA at 0.635 and 0.637. AP doubles from eS to rS to gS for every model, and 70–78% of
+  false positives are background, which points to the features rather than to the labelling.
+- *Measured:* it is one seed per assigner, with seed noise of about ±0.1 mAP. val_mini is +0.6 (39.6 vs 39.0),
+  which hints at a small effect; detecting it needs 2–3 seeds per arm.
+- *Likely:* it should matter more where many objects are thinner than the P2 stride, such as the 0.7 m GSD trucks
+  (3.6–5 px wide). That is why it remains the first ablation in the recommendation (item 2).
+
 ### False alarms
 
 FP = a detection not matched at IoU 0.5 (same greedy matching as `SODAMetric`). FPPI = false positives per 800×800
