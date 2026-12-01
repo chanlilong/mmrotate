@@ -54,6 +54,16 @@ docker run -d --gpus all -p 8200:8200 -e PYTHONPATH=/mmrotate -e HF_HUB_OFFLINE=
     -m api --config /model/config.yaml --weights /model/weights.pth --gsd 0.5
 ```
 
+A TensorRT engine (`tools/tensorrt/convert.py`) is served detector-only from its deploy
+directory, by the `mmrotate-api-trt` service (profile `api-trt`) or `--tensorrt`:
+
+```bash
+MODEL_DIR=/path/to/work_dirs/trt/<run>_fp16 GSD_M=0.5 \
+    docker compose -f docker/docker-compose.yaml --profile api-trt up -d mmrotate-api-trt
+# or by hand: as above, with the deploy directory mounted at /model
+#   ... -m api --tensorrt /model --gsd 0.5
+```
+
 See `api/README.md` for the flags and registering the service in qgis_annotations. To carry the
 image to an airgapped host, save it next to this file (`*.tar.gz` is git-ignored here) and take
 the repo with it:

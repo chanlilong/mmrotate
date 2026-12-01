@@ -15,6 +15,10 @@ at the root (`/health`, `/detect` or `/embed`), and the bare `http://<host>:8200
 address. `GET /` lists what an instance serves. Swagger UI is at `/docs` and ReDoc at
 `/redoc`. Both are **served from `api/static`**, so they work on an airgapped network.
 
+The detector can also run as a **TensorRT engine** converted with `tools/tensorrt/convert.py`
+(`python -m api --tensorrt DEPLOY_DIR`). Such an instance serves the detector only; see
+[Serving a TensorRT engine](#serving-a-tensorrt-engine).
+
 ## Quick start
 
 You need the training config and the checkpoint, nothing else: the backbone's pretrained
@@ -48,6 +52,84 @@ service) before listening. A config and checkpoint that don't fit therefore fail
 `docker run`, not on an annotator's click. The class list comes from the checkpoint's
 `meta.dataset_meta` (else the config, else the dataset class) and must match the head's
 `num_classes`.
+
+## Serving a TensorRT engine
+
+A TensorRT engine runs the same detector faster: 1.2-1.7x end to end against PyTorch fp16 AMP on
+an RTX PRO 6000 Blackwell, at the same mAP for fp16 engines (`docs/en/user_guides/TENSORRT.md`,
+Results). The REST API serves one directly, and `/detect` answers in the same form as with the
+PyTorch model. Only the backbone, neck and head forward run in the engine. Decoding, score
+filtering and rotated NMS are the head's own torch code (`TRTSingleStageDetector`).
+
+**Detector only.** The engine returns detections, not the backbone, neck or head features that
+`/embed` reads, so a `--tensorrt` instance has no similarity service. If annotators also need
+similarity, run a second, PyTorch instance with `--services similarity` on another port.
+
+### 1. Convert, check, serve
+
+Inside the repo image (`docker/Dockerfile`, 2026.11.23 or later has both TensorRT and the API
+packages), **on the GPU model that will serve it** (or see step 3):
+
+```bash
+CONFIG=work_dirs/soda_dinov3/<run>/<run>.yaml
+CKPT=work_dirs/soda_dinov3/<run>/epoch_6.pth
+
+# a. Convert: writes work_dirs/trt/<run>_fp16/{end2end.engine,trt_meta.json,deploy_cfg.py}
+python tools/tensorrt/convert.py $CONFIG $CKPT --out-dir work_dirs/trt/<run>_fp16 \
+    --precision fp16 --batch-size 8
+
+# b. Check the mAP against tools/test.py $CONFIG $CKPT (optional, but do it once per model)
+python tools/tensorrt/test_trt.py work_dirs/trt/<run>_fp16
+
+# c. Serve
+python -m api --tensorrt work_dirs/trt/<run>_fp16 --gsd 0.5
+```
+
+`--tensorrt` takes the deploy directory (or its `deploy_cfg.py`) and **replaces `--config` and
+`--weights`**. `deploy_cfg.py` is the training config with only `model` swapped. The test
+pipeline, data preprocessor, class names and `--image-norm auto` therefore work as with the
+checkpoint. If `--config` / `--weights` (or their environment forms) are set as well, they are
+ignored with a warning.
+
+Docker compose has a service for it, `mmrotate-api-trt` (profile `api-trt`), with the deploy
+directory as `MODEL_DIR`:
+
+```bash
+MODEL_DIR=/path/to/work_dirs/trt/<run>_fp16 GSD_M=0.5 MODEL_NAME=soda-convnext \
+    docker compose -f docker/docker-compose.yaml --profile api-trt up -d mmrotate-api-trt
+```
+
+Register it in the qgis_annotations admin like any detector: kind **fixed classes**, address
+`http://<host>:8200` or `http://<host>:8200/detector`.
+
+### 2. What the engine fixes, and the flags that follow from it
+
+| | With `--tensorrt` |
+|---|---|
+| Services | `detector` (the default). `--services similarity` is refused at start-up. |
+| Input size | The engine's static input (`convert.py --input-shape`, by default the test pipeline's size), not the config's. A larger `--input-size` is refused; a smaller one only warns, because windows are padded to the engine size anyway. |
+| `--detector-tile-size` | Works as before: tiles larger than the input size run as overlapping windows of the engine size. |
+| Batch | The engine has a static batch (`convert.py --batch-size`); a `/detect` request's windows run in chunks of it, the last one padded. Set `--max-batch` to a multiple of it (the start-up log warns otherwise). With the default `--max-batch 8`, convert with `--batch-size 8` (or 4, 2, 1). |
+| Precision | Fixed at conversion (`fp16`, `int8`, `fp8`, ...). `--precision` is ignored with a warning. `/health` and `GET /` report the engine's. |
+| `--pad-mode divisor` | No speed gain (warned): the engine always runs at its full size. |
+| `--device` | Must be a CUDA device. |
+| `model_version` | `<model name>@<digest of end2end.engine>`, so a TensorRT and a PyTorch instance of one checkpoint report different versions. The default model name is `<config name>-trt-<precision>`; `--model-name` overrides it. |
+| `/health`, `GET /` | Also report `runtime: tensorrt` (`pytorch` otherwise). `weights_path` is the engine file. |
+
+### 3. The engine must match the serving machine
+
+An engine loads only with the TensorRT version it was built with, and only on the GPU
+architecture it was built for. `trt_meta.json` records both, and start-up logs them and warns on a
+mismatch before TensorRT refuses the engine. To serve on another GPU than the conversion one
+(TENSORRT.md, *Running on other GPUs*):
+
+- convert with `--keep-onnx` and rebuild the engine on the serving GPU with
+  `python tools/tensorrt/build_engine.py <dir> --out-dir <dir>_<gpu>`. That needs no checkpoint
+  or dataset. Then serve `<dir>_<gpu>`; or
+- convert with `--hardware-compat ampere+` (one engine for every Ampere or newer GPU, somewhat
+  slower on the newest ones), or `same-cc` (GPUs of the build GPU's compute capability).
+
+The deploy directory can be copied as a whole: paths in `deploy_cfg.py` are relative to it.
 
 ## GSD: feeding the model the scale it was trained at
 
@@ -83,7 +165,7 @@ Nothing assumes SODA-A's 800 px.
 | `--detector-tile-size` | input size | `native_size` in the detector's `/health`, i.e. the tile the client sends. A larger tile is cut into overlapping windows of the input size (`--patch-overlap`, 128 px); their boxes are merged with the model's own rotated NMS at the request's `nms_iou`. This cuts HTTP round trips on big GPUs. |
 | `--similarity-tile-size` | input size | `native_size` of the similarity service (px at `gsd_m`, snapped to `out_stride`). Larger tiles run as windows whose core cells are stitched on the stride grid. |
 | `--max-batch`, `--max-side-px` | 8, 2 × tile | Tiles per `/detect` request; the largest tile side accepted. |
-| `--precision` | `fp32` | `fp16` / `bf16` autocast. |
+| `--precision` | `fp32` | `fp16` / `bf16` autocast (ignored with `--tensorrt`). |
 
 ## Image input: any dtype, any band count, the config's pipeline ignored
 
@@ -404,6 +486,7 @@ Both build their URLs as `base + '/health'`.
 |---|---|
 | `api/app.py` | `create_app`: load, build the services, self-test, mount routers and offline docs |
 | `api/model.py` | config + checkpoint loading, class check, ndarray pipeline, GPU lock, NMS override |
+| `api/trt.py` | `--tensorrt`: loading a TensorRT deploy directory, engine input size and batch checks |
 | `api/tiling.py` | input-size detection and validation, the fixed inference pipeline, windows, padding |
 | `api/codec.py`, `api/imaging.py` | tile decoding (any dtype or band count) and `--image-norm` |
 | `api/detector.py` | `/health`, `/detect` |
@@ -420,6 +503,8 @@ Tests:
 - CPU tests use a random-init `rotated_rtmdet_tiny` (DOTA, 1024 input).
 - GPU tests use the SODA-A checkpoints in `work_dirs/soda_dinov3` and skip without CUDA or
   without the checkpoint.
+- `test_tensorrt_api.py` converts the tiny model to a small fp32 engine and serves it. It needs
+  CUDA and `tensorrt`.
 
 ```bash
 sbatch --nodelist=hammond api/slurm_run.sbatch \
@@ -447,5 +532,6 @@ ruff check tests/test_api --config tests/test_api/ruff.toml
   with `--pad-mode divisor`, 0.84 for the neck mean;
   `tests/test_api/test_similarity_api.py::test_vitdet_crop_alignment`). The qgis server
   overlaps its tiles by 128 px and keeps each tile's core, which keeps seams mild.
-- **No TensorRT.** The service runs PyTorch; the TensorRT engines (`mmrotate/tensorrt`) cannot
-  return intermediate features. A TRT detector backend is a possible follow-up.
+- **TensorRT: detector only.** `--tensorrt` serves `/detect` from an engine, but the engines
+  (`mmrotate/tensorrt`) return detections only, not the intermediate features of the
+  similarity service. Similarity always runs PyTorch.

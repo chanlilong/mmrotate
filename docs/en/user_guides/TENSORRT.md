@@ -149,7 +149,42 @@ python tools/tensorrt/convert.py $CONFIG $CKPT --out-dir work_dirs/trt/m_fp16_an
 See [Running on other GPUs](#running-on-other-gpus-ampere-ada-blackwell) for what each option
 costs and why FP8 engines cannot be made portable to Ampere.
 
+### 6. Serve it with the REST API
+
+The REST API for qgis_annotations (`api/`, see `api/README.md`) serves a deploy directory
+in place of a config and checkpoint, from the same image:
+
+```bash
+python -m api --tensorrt work_dirs/trt/comer_fp16 --gsd 0.5     # http://<host>:8200
+
+# or with docker compose, the deploy directory as MODEL_DIR
+MODEL_DIR=$PWD/work_dirs/trt/comer_fp16 GSD_M=0.5 \
+    docker compose -f docker/docker-compose.yaml --profile api-trt up -d mmrotate-api-trt
+```
+
+Register it in the qgis_annotations admin as a **fixed classes** detector at
+`http://<host>:8200/detector`. Things to know when converting an engine for serving:
+
+- **Detector service only.** The engine returns detections, not the intermediate features the
+  similarity service (`/embed`) needs. `--services similarity` is refused; serve similarity
+  from a second, PyTorch instance if it is needed.
+- **The engine fixes the input size, the batch and the precision.** The service windows tiles
+  at the engine's input size, so convert at the size the model was trained at (the default). It
+  runs the windows of a request in chunks of the engine batch: keep the API's `--max-batch`
+  (8 by default) a multiple of `--batch-size`. `--precision` is ignored.
+- **Build it for the serving GPU**: on that GPU, with `build_engine.py` there (step 5a), or with
+  `--hardware-compat`, and with the TensorRT version of the serving image. Start-up warns
+  when `trt_meta.json` does not match the GPU or TensorRT version.
+- Check the mAP with `test_trt.py` (step 3) before deploying, especially INT8 / FP8 engines.
+
+`/health` reports `runtime: tensorrt`, the engine's precision, and a `model_version` derived
+from the engine file. The flags and their interaction with the engine are in `api/README.md`,
+*Serving a TensorRT engine*.
+
 ## Using an engine
+
+To serve an engine over HTTP for qgis_annotations, see step 6 above
+(`python -m api --tensorrt DEPLOY_DIR`).
 
 In Python:
 

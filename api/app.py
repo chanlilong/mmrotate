@@ -8,7 +8,7 @@ import logging
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
 
-from . import detector, similarity
+from . import detector, similarity, trt
 from .docs import install_offline_docs
 from .features import FeatureSpec, default_spec, natural_reading
 from .model import LoadedModel, load
@@ -26,7 +26,8 @@ Serves an mmrotate single-stage detector over the qgis_annotations REST contract
   `http://<host>:<port>/similarity` with kind **Similarity features**.
 
 When only one service is enabled it is also served at the root (`/health`, `/detect` or `/embed`).
-`GET /` lists what this instance serves.
+`GET /` lists what this instance serves. An instance started with `--tensorrt` runs a TensorRT
+engine and serves the detector only.
 """
 
 
@@ -45,6 +46,8 @@ class ServiceIndex(BaseModel):
     input_size_source: str
     image_norm: str = Field(description='equalize | passthrough | none (see --image-norm)')
     image_norm_source: str
+    runtime: str = Field(description='pytorch | tensorrt (--tensorrt)')
+    precision: str
     services: list[ServiceInfo]
 
 
@@ -52,6 +55,11 @@ def build_services(
     settings: Settings, lm: LoadedModel
 ) -> tuple[detector.DetectorService | None, similarity.SimilarityService | None]:
     det = sim = None
+    if 'similarity' in settings.services and lm.runtime != 'pytorch':
+        raise ValueError(
+            f'the similarity service needs a PyTorch model, not a {lm.runtime} one: the engine '
+            'returns detections only (use --services detector)'
+        )
     if 'detector' in settings.services:
         det = detector.DetectorService(
             lm,
@@ -98,12 +106,40 @@ def build_services(
     return det, sim
 
 
+def _load_tensorrt(settings: Settings) -> LoadedModel:
+    """``--tensorrt``: the deploy directory stands in for ``--config``, ``--weights``."""
+    if settings.config or settings.weights:
+        log.warning(
+            '--tensorrt %s: ignoring --config %r / --weights %r (the deploy directory has its '
+            'own deploy_cfg.py and engine)',
+            settings.tensorrt,
+            settings.config,
+            settings.weights,
+        )
+    if settings.precision != 'fp32':
+        log.warning(
+            '--tensorrt: ignoring --precision %s, the engine precision was fixed at conversion',
+            settings.precision,
+        )
+    return trt.load_tensorrt(
+        str(settings.tensorrt),
+        device=settings.device,
+        model_name=settings.model_name,
+        input_size=settings.input_size,
+        resize_mode=settings.resize_mode,
+        pad_mode=settings.pad_mode,
+        image_norm=settings.image_norm,
+    )
+
+
 def create_app(settings: Settings, lm: LoadedModel | None = None) -> FastAPI:
     """Load the model (unless given), build the services, self-test them, return the app.
 
     Everything heavy happens here, before uvicorn starts listening: a config and checkpoint
     that do not fit fail at start-up, not on an annotator's click.
     """
+    if lm is None and settings.tensorrt:
+        lm = _load_tensorrt(settings)
     if lm is None:
         lm = load(
             settings.config,
@@ -116,6 +152,8 @@ def create_app(settings: Settings, lm: LoadedModel | None = None) -> FastAPI:
             pad_mode=settings.pad_mode,
             image_norm=settings.image_norm,
         )
+    if lm.runtime == 'tensorrt':
+        trt.check_max_batch(lm, settings.max_batch)
     det, sim = build_services(settings, lm)
     if settings.self_test:
         if det is not None:
@@ -175,6 +213,8 @@ def create_app(settings: Settings, lm: LoadedModel | None = None) -> FastAPI:
             input_size_source=lm.input_size_source,
             image_norm=lm.image_norm.mode,
             image_norm_source=lm.image_norm.source,
+            runtime=lm.runtime,
+            precision=lm.precision,
             services=services,
         )
 

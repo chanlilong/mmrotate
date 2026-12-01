@@ -50,6 +50,7 @@ class DetectorHealth(BaseModel):
     patch_overlap: int
     precision: str
     device: str
+    runtime: str = Field('pytorch', description='pytorch | tensorrt (--tensorrt)')
 
 
 class DetectRequest(BaseModel):
@@ -158,6 +159,7 @@ class DetectorService:
             patch_overlap=self.patch_overlap,
             precision=lm.precision,
             device=lm.device,
+            runtime=lm.runtime,
         )
 
     # ---------------------------------------------------------------- inference
