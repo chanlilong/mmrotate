@@ -1,0 +1,16 @@
+# A5 / IoU-RKA, top-3: control for A4. The same ranking assigner, but priors
+# are ranked by the rotated IoU between the GT and the 4x-stride prior box
+# instead of NWD (the paper's "RKA without NWD" row). A4 vs A5 isolates the
+# similarity metric; A1 vs A4 isolates static vs prediction-aware assignment.
+_base_: ./_base_/rtmdet-p2_convnext-t-dinov3_12e.yaml
+
+model:
+  train_cfg:
+    assigner:
+      _delete_: true
+      type: RankingAssigner
+      topk: 3
+      neg_thr: 0.3
+      point_prior_scale: 4.0
+      iou_calculator: {type: RBboxOverlaps2D}
+      quality_calculator: {type: RBboxOverlaps2D}

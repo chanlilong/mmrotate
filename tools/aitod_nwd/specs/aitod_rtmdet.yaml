@@ -1,0 +1,55 @@
+# Assigner arms of the AI-TOD v2 study (configs/aitod_nwd), at their config
+# values, for
+#   tools/assigner_tuning/assigner_probe.py <config> --checkpoint <ckpt> \
+#       --spec tools/aitod_nwd/specs/aitod_rtmdet.yaml --no-config-assigner \
+#       --size-edges 8 12 16 32
+# C = 12.7 px is the AI-TOD v2 mean sqrt(w*h). Pass --cfg-options to point the
+# probe at another dataset (the SODA-A run uses C = 16.6 via its own spec).
+dsl:  # A1
+  base:
+    type: ChunkedDynamicSoftLabelAssigner
+    iou_calculator: {type: RBboxOverlaps2D}
+    topk: 13
+  sweep: {}
+
+nwd-dsl-rka:  # A2
+  base:
+    type: RankingDynamicSoftLabelAssigner
+    topk: 13
+    rka_topk: 3
+    rka_prior_scale: 4.0
+    rka_calculator: {type: RBboxNWD2D, constant: 12.7}
+    iou_calculator: {type: RBboxOverlaps2D}
+  sweep: {}
+
+nwd-rka:  # A4 (top-3) and A3 (top-9)
+  base:
+    type: RankingAssigner
+    topk: 3
+    neg_thr: 0.3
+    point_prior_scale: 4.0
+    iou_calculator: {type: RBboxNWD2D, constant: 12.7}
+    quality_calculator: {type: RBboxOverlaps2D}
+  sweep:
+    topk: [9]
+
+iou-rka:  # A5
+  base:
+    type: RankingAssigner
+    topk: 3
+    neg_thr: 0.3
+    point_prior_scale: 4.0
+    iou_calculator: {type: RBboxOverlaps2D}
+    quality_calculator: {type: RBboxOverlaps2D}
+  sweep: {}
+
+nwd-cost-dsl:  # A6
+  base:
+    type: NWDCostDynamicSoftLabelAssigner
+    topk: 13
+    rka_topk: 3
+    rka_prior_scale: 4.0
+    rka_calculator: {type: RBboxNWD2D, constant: 12.7}
+    iou_calculator: {type: RBboxNWD2D, constant: 12.7}
+    quality_calculator: {type: RBboxOverlaps2D}
+  sweep: {}

@@ -1,0 +1,4 @@
+# A1 / baseline: RTMDet's dynamic soft-label assigner (DSL). Candidates are the
+# priors whose centre lies inside a GT; the cost uses the IoU of the predicted
+# box, and k is dynamic (sum of the GT's top-13 IoUs).
+_base_: ./_base_/rtmdet-p2_convnext-t-dinov3_12e.yaml
