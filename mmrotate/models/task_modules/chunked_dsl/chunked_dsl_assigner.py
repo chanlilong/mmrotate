@@ -41,15 +41,25 @@ class ChunkedDynamicSoftLabelAssigner(DynamicSoftLabelAssigner):
         chunk_budget_mb (float | None): Approximate memory for the temporaries
             of one GT slice. ``None`` computes all GTs at once (like mmdet).
             Defaults to 1024.
+        min_dynamic_k (int): Floor of each GT's dynamic k (mmdet uses 1).
+            A tiny GT's IoUs are small, so its dynamic k is about 1-2; a floor
+            of 3 gives it as many positives as NWD-RKA top-3 while larger GTs
+            keep DSL's k. A positive can still go to a neighbouring GT with a
+            lower cost, so the floor is not a guarantee. Defaults to 1.
         **kwargs: ``DynamicSoftLabelAssigner`` arguments (``soft_center_radius``,
             ``topk``, ``iou_weight``, ``iou_calculator``).
     """
 
-    def __init__(self, chunk_budget_mb: float | None = 1024.0, **kwargs: object) -> None:
+    def __init__(
+        self, chunk_budget_mb: float | None = 1024.0, min_dynamic_k: int = 1, **kwargs: object
+    ) -> None:
         super().__init__(**kwargs)
         if chunk_budget_mb is not None and chunk_budget_mb <= 0:
             raise ValueError(f'chunk_budget_mb must be positive or None, got {chunk_budget_mb}')
+        if min_dynamic_k < 1:
+            raise ValueError(f'min_dynamic_k must be >= 1, got {min_dynamic_k}')
         self.chunk_budget_mb = chunk_budget_mb
+        self.min_dynamic_k = min_dynamic_k
 
     def candidate_mask(
         self, priors: Tensor, gt_bboxes: BaseBoxes | Tensor, num_bboxes: int
@@ -147,7 +157,7 @@ class ChunkedDynamicSoftLabelAssigner(DynamicSoftLabelAssigner):
         candidate_topk = min(self.topk, pairwise_ious.size(0))
         topk_ious, _ = torch.topk(pairwise_ious, candidate_topk, dim=0)
         # calculate dynamic k for each gt
-        dynamic_ks = torch.clamp(topk_ious.sum(0).int(), min=1)
+        dynamic_ks = torch.clamp(topk_ious.sum(0).int(), min=self.min_dynamic_k, max=num_priors)
 
         # One more row than the largest k, to see a tie at the cut.
         rows = min(int(dynamic_ks.max()) + 1, num_priors)

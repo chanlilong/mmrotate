@@ -14,6 +14,7 @@
 #   tools/aitod_nwd/run_experiments.sh nonms <config> [seed]  # re-test without NMS
 #   tools/aitod_nwd/run_experiments.sh tuned    # T1-T4 (assigner-advisor suggestions), if written
 #   tools/aitod_nwd/run_experiments.sh seeds2   # A7 and H2 with seed 1
+#   tools/aitod_nwd/run_experiments.sh mink     # M1: NWD-DSL-RKA with a dynamic-k floor of 3
 #   tools/aitod_nwd/run_experiments.sh one <config> [seed]
 #   tools/aitod_nwd/run_experiments.sh collect  # markdown results
 #
@@ -46,6 +47,7 @@ FH_NWD_K3=$P-fh-nwd-k3-12e-aitod.yaml
 HUNGARIAN=("$FH_IOU" "$FH_NWD" "$FH_NWD_K3")
 TUNED=("$P-tuned-dsl-12e-aitod.yaml" "$P-tuned-nwd-dsl-rka-12e-aitod.yaml"
        "$P-tuned-nwd-rka-12e-aitod.yaml" "$P-tuned-fh-12e-aitod.yaml")
+MINK=$P-nwd-dsl-rka-mink3-12e-aitod.yaml
 
 in_docker() {
     docker run --rm --gpus "device=$GPU" --ipc=host --shm-size=16g \
@@ -147,6 +149,9 @@ case ${1:-} in
         train_test "$FH_NWD" 1
         nonms "$FH_NWD" 1
         ;;
+    mink)
+        train_test "$MINK"
+        ;;
     rtmdet)
         for cfg in "${RTMDET[@]}"; do train_test "$cfg"; done
         ;;
@@ -170,7 +175,7 @@ case ${1:-} in
         in_docker python tools/aitod_nwd/collect_results.py "$WORK"
         ;;
     *)
-        sed -n '3,21p' "$0"
+        sed -n '3,22p' "$0"
         exit 1
         ;;
 esac

@@ -1,0 +1,11 @@
+# M1 / NWD-DSL-RKA with a floor of 3 on DSL's dynamic k. A tiny GT's IoUs are
+# small, so DSL gives it about 1-2 positives; NWD-RKA top-3 (A7) gained on
+# objects under 16 px by giving every GT 3. Here every GT gets at least 3
+# (its 3 NWD-nearest priors are always candidates) while larger GTs keep DSL's
+# dynamic k, which A7's fixed k loses on (README, Finding 6). Otherwise A2.
+_base_: ./convnext-t-dinov3_rtmdet-p2-nwd-dsl-rka-12e-aitod.yaml
+
+model:
+  train_cfg:
+    assigner:
+      min_dynamic_k: 3

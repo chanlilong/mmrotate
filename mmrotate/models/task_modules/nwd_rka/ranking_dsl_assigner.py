@@ -41,7 +41,8 @@ class RankingDynamicSoftLabelAssigner(ChunkedDynamicSoftLabelAssigner):
         chunk_budget_mb (float | None): Memory for one GT slice's temporaries;
             ``None`` computes all GTs at once. Defaults to 1024.
         **kwargs: ``DynamicSoftLabelAssigner`` arguments (``soft_center_radius``,
-            ``topk``, ``iou_weight``, ``iou_calculator``).
+            ``topk``, ``iou_weight``, ``iou_calculator``) and ``min_dynamic_k``
+            (see ``ChunkedDynamicSoftLabelAssigner``).
     """
 
     def __init__(

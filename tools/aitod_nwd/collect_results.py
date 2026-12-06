@@ -48,6 +48,7 @@ ARMS = {
     'convnext-t-dinov3_rtmdet-p2-tuned-nwd-dsl-rka-12e-aitod': 'T2 RTMDet, advisor NWD-DSL-RKA',
     'convnext-t-dinov3_rtmdet-p2-tuned-nwd-rka-12e-aitod': 'T3 RTMDet, advisor NWD-RKA',
     'convnext-t-dinov3_rtmdet-p2-tuned-fh-12e-aitod': 'T4 RTMDet, advisor FastHungarian',
+    'convnext-t-dinov3_rtmdet-p2-nwd-dsl-rka-mink3-12e-aitod': 'M1 RTMDet, NWD-DSL-RKA min k 3',
 }
 
 
