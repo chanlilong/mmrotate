@@ -1,0 +1,20 @@
+# Lint config for the label-assigner notebook and its helpers (kept local so the
+# repository-wide flake8/isort/yapf setup is untouched).
+target-version = "py310"
+line-length = 100
+
+[format]
+quote-style = "single"
+
+[lint]
+select = ["E", "W", "F", "I", "UP", "B", "N", "ANN"]
+# Upper-case tensor dims (N, M, G) are idiomatic here and match upstream.
+ignore = ["N803", "N806", "N812"]
+
+[lint.isort]
+known-first-party = ["mmrotate"]
+
+[lint.per-file-ignores]
+# Notebook cells: imports follow the sys.path setup, and markdown-width
+# plotting code is easier to read unwrapped.
+"*.ipynb" = ["E402", "E501"]
