@@ -75,7 +75,9 @@ How to apply this:
    On AI-TOD it gained +1.0 AP under 8 px and +0.5 mAP over two seeds. Expect the gain only where many objects get
    just 1–2 DSL positives (objects under about 10 px at stride 4): it comes from the fixed 3 positives per object,
    not from NWD itself ([AI-TOD Finding 6](../aitod_nwd/README.md#6-why-nwd-dsl-rka-is-not-the-best-of-both-worlds)). Don't add NWD to DSL (NWD-DSL-RKA, NWD-cost DSL):
-   neither gains measurably. Other prediction-aware assigners (TOOD/TAL, OTA/SimOTA) weren't tested.
+   neither gains measurably. If larger objects matter as much, NWD-DSL-RKA with `min_dynamic_k: 3` (arm M1) keeps
+   DSL's AP_s and AP_m and gets most of the gain under 8 px (AP_vt 6.1 against 5.4), but its mAP ties NWD-DSL-RKA
+   (18.4, one seed). Other prediction-aware assigners (TOOD/TAL, OTA/SimOTA) weren't tested.
 3. **Never use NWD-RKA on point priors with `neg_thr` 0.3.** NWD decays slowly, so at 0.3 it leaves about 28 priors
    per AI-TOD object non-negative (51 on SODA-A), against about 6 with IoU. Only the top-k are positives; the rest
    get no classification loss, which cost 1.7 mAP on AI-TOD (A4 against A7). The RTMDet and C-RADIOv4 NWD-RKA

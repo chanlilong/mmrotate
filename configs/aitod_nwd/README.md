@@ -33,6 +33,9 @@ training-free assigner advisor (`tools/assigner_advisor/`).
   gain under 8 px. NWD-cost DSL is ±0.0 on test and −0.9 on val. DSL picks positives among the stride-4 points inside
   each box, scored by the IoU of the *predicted* box, and leaves only 0.9% of objects without a positive (against
   90.6% for Faster R-CNN's MaxIoU), so there is almost nothing for NWD to add.
+- **A floor of 3 positives on NWD-DSL-RKA (M1) recovers most of A7's gain under 8 px, but not its mAP.** AP_vt rises
+  from 5.4 to 6.1 (A7: 6.5) while AP_s and AP_m stay at DSL's level, yet mAP is 18.4: a tie with NWD-DSL-RKA
+  (18.3), below A7 (18.6), one seed. See [Finding 6](#6-why-nwd-dsl-rka-is-not-the-best-of-both-worlds).
 - **SODA-A was not the problem.** The paper-style arms behave the same on both datasets. AI-TOD has smaller objects
   (mean √(wh) 12.7 px against 16.6 px) and more of them under 8 px (17% against 11%), yet NWD-DSL-RKA gains no more
   there. On SODA-A the ignore band is even wider (51 priors per object), which likely explains most of NWD-RKA's −2.0
@@ -77,6 +80,7 @@ tested with NMS (rotated, IoU 0.1); the NMS-free results are in [One-to-one matc
 | T2 | RTMDet-P2 | advisor's NWD-DSL-RKA (`rka_topk` 1, scale 3) | 17.4 | 41.9 | 11.2 | 4.8 | 16.5 | 22.1 | 33.2 |
 | T3 | RTMDet-P2 | advisor's NWD-RKA (top-3, scale 3, no band) | 18.2 | 45.1 | 11.3 | 6.2 | 17.9 | 22.2 | 29.4 |
 | T4 | RTMDet-P2 | advisor's FastHungarian (IoU cost, 64 candidates) | 16.1 | 41.7 | 8.9 | 5.0 | 15.7 | 19.7 | 23.7 |
+| M1 | RTMDet-P2 | NWD-DSL-RKA with `min_dynamic_k` 3 | 18.4 | 44.5 | 11.9 | 6.1 | 17.3 | 23.1 | 33.0 |
 
 Val mAP at the last epoch, from the same runs:
 
@@ -84,9 +88,9 @@ Val mAP at the last epoch, from the same runs:
 |---|---|---|---|---|---|---|---|---|
 | 13.4 | 20.9 | 19.9 / 20.4 | 20.2 / 20.0 | 19.2 | 19.9 | 19.0 | 18.7 | **21.0 / 20.5** |
 
-| H1 | H2 (s0 / s1) | H3 | T1 | T2 | T3 | T4 |
-|---|---|---|---|---|---|---|
-| 17.5 | 18.7 / 18.2 | 19.5 | 18.9 | 19.0 | 20.5 | 18.0 |
+| H1 | H2 (s0 / s1) | H3 | T1 | T2 | T3 | T4 | M1 |
+|---|---|---|---|---|---|---|---|
+| 17.5 | 18.7 / 18.2 | 19.5 | 18.9 | 19.0 | 20.5 | 18.0 | 20.3 |
 
 Per class (test, seed 0):
 
@@ -101,6 +105,7 @@ Per class (test, seed 0):
 | A7 NWD-RKA k3, no band | 19.4 | 14.4 | 35.9 | 30.9 | 12.8 | 25.8 | 9.0 | 0.9 |
 | H2 FastHungarian NWD | 14.8 | 11.3 | 34.2 | 28.8 | 8.7 | 24.9 | 8.4 | 1.4 |
 | H3 FastHungarian NWD k3 | 16.0 | 13.9 | 36.6 | 30.4 | 10.2 | 25.6 | 9.0 | 1.0 |
+| M1 NWD-DSL-RKA min k 3 | 21.1 | 11.7 | 35.7 | 30.4 | 12.5 | 26.0 | 9.1 | 0.6 |
 
 The full tables (all seeds, all classes, val curves) are written by `run_experiments.sh collect` to
 `work_dirs/aitod_nwd/results.md`.
@@ -244,6 +249,7 @@ against 18.3 ± 0.0). The size bins show why:
 | A6 NWD-cost DSL | 18.1 | 5.6 | 17.5 | 22.7 | 31.3 |
 | A5 IoU-RKA top-3 (with the band) | 17.8 | **6.5** | 17.5 | 21.3 | 31.0 |
 | A7 NWD-RKA top-3, no band | **18.6** | **6.5** | **17.9** | 22.2 | 32.9 |
+| M1 NWD-DSL-RKA, `min_dynamic_k` 3 (1 seed) | 18.4 | 6.1 | 17.3 | **23.1** | 33.0 |
 
 - **A7's gain is under 16 px, and it comes from the fixed 3 positives, not from NWD.** A5 ranks by IoU and still
   keeps its ignore band, yet matches A7's AP_vt (6.5).
@@ -252,8 +258,27 @@ against 18.3 ± 0.0). The size bins show why:
 - **NWD in DSL's cost (A6) changes which priors win, not how many.** It ties DSL.
 - **The fixed k = 3 is too few for larger objects.** There A7 is below DSL (AP_s −0.5, AP_m −0.5).
 
-The real combination would be DSL's dynamic k with a floor of about 3 positives for tiny objects. Arm M1 (in progress)
-tests that: DSL with a minimum dynamic k.
+The real combination would be DSL's dynamic k with a floor of about 3 positives for tiny objects. Arm M1 tests that:
+NWD-DSL-RKA with `min_dynamic_k: 3`, so every object gets at least 3 positives and larger objects keep DSL's dynamic
+k. The floor goes on NWD-DSL-RKA rather than plain DSL because DSL's candidates are the priors whose centre lies
+inside *some* object: for an isolated tiny object, plain DSL has fewer than 3 candidates to give it, and in a dense
+scene the extra positives would be priors inside its neighbours. NWD-DSL-RKA always adds each object's 3
+NWD-nearest priors, so the floor can be met. It is not a guarantee: a neighbour with a lower cost still wins a
+shared prior.
+
+- **The floor works where it was meant to.** AP_vt goes from 5.4 (A2) to 6.1, about two thirds of the way to A7's
+  6.5. AP_s (23.1) and AP_m (33.0) stay at DSL's level (22.7, 33.4), while A7 drops to 22.2 and 32.9. This supports the explanation
+  above: tiny objects gain from more positives, and DSL's dynamic k is the right count for larger objects.
+- **It does not add up to a better mAP.** 18.4 against A2's 18.3 ± 0.0 is a tie on one seed, and A7 (18.6 ± 0.1)
+  stays ahead. The 8–16 px bin, which holds 73% of the test objects, decides mAP: M1 leaves AP_t at 17.3 while A7
+  reaches 17.9. Val agrees: M1 20.3, A2 20.1, A7 20.8 (seed means).
+- **Why AP_t does not move is open.** A likely reason, not measured: for 8–16 px objects DSL's dynamic k is already
+  2–3, so a floor of 3 changes little there, and A7's AP_t gain would come from something else it does differently,
+  for example ranking by the prior box rather than by the predicted box. A floor of 4–5, or a size-dependent floor,
+  would test this.
+
+Recommendation: A7 remains the best assigner here. Use M1 when larger objects matter as much as tiny ones: it gives
+DSL's AP_s and AP_m with most of A7's AP_vt.
 
 ## One-to-one matching: FastHungarian
 
@@ -418,6 +443,7 @@ The AI-TOD advice comes from the trained arms above (12 epochs, test mAP).
 | DSL | `topk` | number of IoUs summed into the dynamic k, i.e. the cap on positives per object | more positives for larger objects; tiny objects barely change (their k is already ~1–2) | **keep 13**: 5 lost 0.5 mAP (T1) |
 | DSL | `soft_center_radius` | distance (in strides) at which the centre cost reaches 1 | positives may lie further from the centre | keep 3. Only 1 hurts (more starvation, worse fit). |
 | DSL | `iou_weight` | weight of the predicted box fit in the cost | trust predictions over geometry | flat; keep 3 |
+| DSL, NWD-DSL-RKA | `min_dynamic_k` | floor on the dynamic k (default 1, mmdet's behaviour) | more positives for tiny objects only | 3 on NWD-DSL-RKA: AP_vt +0.7, mAP a tie (M1); not useful on plain DSL, which lacks candidates for tiny objects |
 | NWD-DSL-RKA | `rka_topk` | extra NWD-nearest candidates per object | fewer starved tiny objects | **keep 3**: 1 lost 0.9 mAP and 0.6 AP_vt (T2) |
 | NWD-DSL-RKA | `rka_prior_scale`, `C` | how priors are ranked for the extra candidates | none measurable | 4 and 12.7 |
 | NWD-RKA | `topk` | positives per object, the same for every size | more positives, poorer fit (pos IoU 0.65 at 1 → 0.55 at 9) | 3 |
@@ -512,6 +538,7 @@ about objects under 10 px. Use SODA-A for anything about the target domain (rota
 | T2 | `...-tuned-nwd-dsl-rka-12e-aitod.yaml` | the advisor's first NWD-DSL-RKA suggestion: `rka_topk` 1, `rka_prior_scale` 3 |
 | T3 | `...-tuned-nwd-rka-12e-aitod.yaml` | the advisor's NWD-RKA suggestion: top-3, `neg_thr` 1.01, `point_prior_scale` 3 |
 | T4 | `...-tuned-fh-12e-aitod.yaml` | the advisor's FastHungarian suggestion: IoU cost, 64 candidates |
+| M1 | `...-nwd-dsl-rka-mink3-12e-aitod.yaml` | A2 with `min_dynamic_k: 3`: at least 3 positives per object, DSL's dynamic k above that |
 | F1 | `rotated-faster-rcnn-le90_r50_fpn_1x_aitod.yaml` | the paper's baseline |
 | F2 | `rotated-faster-rcnn-le90_r50_fpn_nwd-rka-1x_aitod.yaml` | the paper's NWD-RKA (RPN top-2, `neg_thr` 0.3) |
 
@@ -539,6 +566,7 @@ tools/aitod_nwd/run_experiments.sh one configs/aitod_nwd/convnext-t-dinov3_rtmde
 tools/aitod_nwd/run_experiments.sh hungarian # H1-H3, then the NMS-free tests of H1-H3 and A1
 tools/aitod_nwd/run_experiments.sh tuned     # T1-T4 (advisor suggestions), NMS-free test of T4
 tools/aitod_nwd/run_experiments.sh seeds2    # A7 and H2 with seed 1 (+ H2 NMS-free)
+tools/aitod_nwd/run_experiments.sh mink      # M1: NWD-DSL-RKA with a minimum dynamic k of 3
 tools/aitod_nwd/run_experiments.sh nonms configs/aitod_nwd/<config>.yaml [seed]   # re-test without NMS
 tools/aitod_nwd/run_experiments.sh collect   # work_dirs/aitod_nwd/results.md
 
