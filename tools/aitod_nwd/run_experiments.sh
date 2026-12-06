@@ -10,6 +10,10 @@
 #   tools/aitod_nwd/run_experiments.sh frcnn    # F1, F2 (paper reproduction)
 #   tools/aitod_nwd/run_experiments.sh seeds    # A1, A2 with seed 1
 #   tools/aitod_nwd/run_experiments.sh all      # rtmdet, frcnn, seeds
+#   tools/aitod_nwd/run_experiments.sh hungarian  # H1-H3 (FastHungarian), then their NMS-free tests
+#   tools/aitod_nwd/run_experiments.sh nonms <config> [seed]  # re-test without NMS
+#   tools/aitod_nwd/run_experiments.sh tuned    # T1-T4 (assigner-advisor suggestions), if written
+#   tools/aitod_nwd/run_experiments.sh seeds2   # A7 and H2 with seed 1
 #   tools/aitod_nwd/run_experiments.sh one <config> [seed]
 #   tools/aitod_nwd/run_experiments.sh collect  # markdown results
 #
@@ -34,7 +38,14 @@ IOU_RKA_K3=$P-iou-rka-k3-12e-aitod.yaml
 NWD_COST_DSL=$P-nwd-cost-dsl-12e-aitod.yaml
 FRCNN=$CFG/rotated-faster-rcnn-le90_r50_fpn_1x_aitod.yaml
 FRCNN_NWD=$CFG/rotated-faster-rcnn-le90_r50_fpn_nwd-rka-1x_aitod.yaml
+NWD_RKA_NOIGN=$P-nwd-rka-k3-noign-12e-aitod.yaml
 RTMDET=("$DSL" "$NWD_DSL_RKA" "$IOU_RKA_K3" "$NWD_RKA_K3" "$NWD_RKA_K9" "$NWD_COST_DSL")
+FH_IOU=$P-fh-iou-12e-aitod.yaml
+FH_NWD=$P-fh-nwd-12e-aitod.yaml
+FH_NWD_K3=$P-fh-nwd-k3-12e-aitod.yaml
+HUNGARIAN=("$FH_IOU" "$FH_NWD" "$FH_NWD_K3")
+TUNED=("$P-tuned-dsl-12e-aitod.yaml" "$P-tuned-nwd-dsl-rka-12e-aitod.yaml"
+       "$P-tuned-nwd-rka-12e-aitod.yaml" "$P-tuned-fh-12e-aitod.yaml")
 
 in_docker() {
     docker run --rm --gpus "device=$GPU" --ipc=host --shm-size=16g \
@@ -78,6 +89,24 @@ train_test() {
         --out "$wd/preds_test.pkl" ${CFG_OPTS[@]:+--cfg-options "${CFG_OPTS[@]}"}
 }
 
+# nonms <config> [seed]: test the run's last checkpoint with NMS disabled
+# (rotated NMS at IoU 1.0 suppresses nothing), into <run>/test_nonms. This is
+# how a one-to-one (NMS-free) detector is meant to be evaluated.
+nonms() {
+    local cfg=$1 seed=${2:-0}
+    local name wd ckpt
+    name=$(run_name "$cfg" "$seed")
+    wd=$WORK/$name
+    if compgen -G "$wd/test_nonms/*/*.json" >/dev/null; then
+        echo "[skip] $name no-NMS test (metrics present)"
+        return
+    fi
+    ckpt=$(sed 's#^/mmrotate/##' "$wd/last_checkpoint")
+    echo "[test-nonms] $name: $ckpt ($(date))"
+    in_docker python tools/test.py "$cfg" "$ckpt" --work-dir "$wd/test_nonms" \
+        --cfg-options model.test_cfg.nms.iou_threshold=1.0 "${CFG_OPTS[@]}"
+}
+
 # smoke <config>: a few iterations and a small test, to catch config errors
 # before the long runs.
 smoke() {
@@ -95,7 +124,28 @@ smoke() {
 
 case ${1:-} in
     smoke)
-        for cfg in "${RTMDET[@]}" "$FRCNN" "$FRCNN_NWD"; do smoke "$cfg"; done
+        for cfg in "${RTMDET[@]}" "$FRCNN" "$FRCNN_NWD" "${HUNGARIAN[@]}"; do smoke "$cfg"; done
+        ;;
+    smoke-hungarian)
+        for cfg in "${HUNGARIAN[@]}"; do smoke "$cfg"; done
+        ;;
+    hungarian)
+        for cfg in "${HUNGARIAN[@]}"; do train_test "$cfg"; done
+        for cfg in "${HUNGARIAN[@]}" "$DSL"; do nonms "$cfg"; done
+        ;;
+    nonms)
+        nonms "$2" "${3:-0}"
+        ;;
+    tuned)
+        for cfg in "${TUNED[@]}"; do
+            if [[ -f $cfg ]]; then train_test "$cfg"; else echo "[skip] $cfg (not written)"; fi
+        done
+        [[ -f ${TUNED[3]} ]] && nonms "${TUNED[3]}"  # the FastHungarian arm is one-to-one
+        ;;
+    seeds2)
+        train_test "$NWD_RKA_NOIGN" 1
+        train_test "$FH_NWD" 1
+        nonms "$FH_NWD" 1
         ;;
     rtmdet)
         for cfg in "${RTMDET[@]}"; do train_test "$cfg"; done
@@ -120,7 +170,7 @@ case ${1:-} in
         in_docker python tools/aitod_nwd/collect_results.py "$WORK"
         ;;
     *)
-        sed -n '3,17p' "$0"
+        sed -n '3,21p' "$0"
         exit 1
         ;;
 esac

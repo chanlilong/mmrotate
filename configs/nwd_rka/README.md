@@ -50,12 +50,12 @@ that are too large for the objects:
 **On RTMDet, NWD only helps as a ranking assigner with the ignore band removed.** DSL picks positives among the
 stride-4 points inside each box, scored by the IoU of the *predicted* box, and leaves under 1% of AI-TOD objects
 without a positive, so adding NWD to DSL changes almost nothing. NWD-RKA with the paper's `neg_thr` 0.3 loses to DSL
-because of the priors it ignores (see point 3). Without them it is the best RTMDet arm, on one seed. Against DSL
-(two seeds, 18.1 ± 0.2 mAP on AI-TOD):
+because of the priors it ignores (see point 3). Without them it is the best RTMDet arm (18.6 ± 0.1 over two seeds).
+Against DSL (two seeds, 18.1 ± 0.2 mAP on AI-TOD):
 
 | on RTMDet-P2 | AI-TOD mAP vs DSL | AI-TOD AP_vt vs DSL | SODA-A mAP vs DSL | verdict |
 |---|---|---|---|---|
-| NWD-RKA top-3, `neg_thr` 1.01 (no ignore band) | **+0.5** (val +0.9) | **+1.0** | not run | best arm; confirm with a second seed |
+| NWD-RKA top-3, `neg_thr` 1.01 (no ignore band) | **+0.5** (val +0.6), 2 seeds | **+1.0** | not run | best arm |
 | NWD-DSL-RKA (NWD top-3 added to DSL's candidates) | +0.2 (seed noise) | −0.1 | −0.1 | harmless, no measurable gain |
 | NWD-cost DSL (NWD in DSL's cost and dynamic k) | ±0.0 (val −0.9) | +0.1 | – | no gain; positives fit worse |
 | NWD-RKA top-9, `neg_thr` 0.3 | −0.4 | −0.1 | −2.0 | worse |
@@ -72,8 +72,9 @@ How to apply this:
    `point_prior_scale: 4.0`, `RBboxNWD2D` at the dataset's C, `quality_calculator: {type: RBboxOverlaps2D}` and
    **`neg_thr: 1.01`**, as in
    [`convnext-t-dinov3_rtmdet-p2-nwd-rka-k3-noign-12e-aitod.yaml`](../aitod_nwd/convnext-t-dinov3_rtmdet-p2-nwd-rka-k3-noign-12e-aitod.yaml).
-   On AI-TOD it gained +1.0 AP under 8 px and +0.5 mAP, on one seed. Expect the gain only where many objects get
-   just 1–2 DSL positives (objects under about 10 px at stride 4). Don't add NWD to DSL (NWD-DSL-RKA, NWD-cost DSL):
+   On AI-TOD it gained +1.0 AP under 8 px and +0.5 mAP over two seeds. Expect the gain only where many objects get
+   just 1–2 DSL positives (objects under about 10 px at stride 4): it comes from the fixed 3 positives per object,
+   not from NWD itself ([AI-TOD Finding 6](../aitod_nwd/README.md#6-why-nwd-dsl-rka-is-not-the-best-of-both-worlds)). Don't add NWD to DSL (NWD-DSL-RKA, NWD-cost DSL):
    neither gains measurably. Other prediction-aware assigners (TOOD/TAL, OTA/SimOTA) weren't tested.
 3. **Never use NWD-RKA on point priors with `neg_thr` 0.3.** NWD decays slowly, so at 0.3 it leaves about 28 priors
    per AI-TOD object non-negative (51 on SODA-A), against about 6 with IoU. Only the top-k are positives; the rest
@@ -87,3 +88,8 @@ How to apply this:
    configs above use the paper's 12.8.
 5. **Use rotated IoU, not NWD, as the soft target and box-loss weight** (`quality_calculator`). An NWD target is
    positive even for degenerate boxes.
+6. **For NMS-free inference**, `FastHungarianAssigner` with an NWD box cost (one positive per object) gave 17.5 mAP
+   on AI-TOD without NMS, against 18.1 for DSL with NMS
+   ([One-to-one matching](../aitod_nwd/README.md#one-to-one-matching-fasthungarian)).
+7. **To tune any of these assigners** for a new dataset, start with `tools/assigner_advisor/suggest_assigner.py`
+   (no training) and read its limits in [Tuning the assigners](../aitod_nwd/README.md#tuning-the-assigners).

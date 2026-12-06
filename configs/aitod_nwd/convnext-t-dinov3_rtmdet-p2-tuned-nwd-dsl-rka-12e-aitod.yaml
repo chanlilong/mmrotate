@@ -1,0 +1,18 @@
+# T2 / NWD-DSL-RKA with the advisor's suggestion: rka_topk 3 -> 1 (the knee of
+# tiny-object starvation), rka_prior_scale 4 -> 3 (3 x 4 px ~ the median object;
+# a tie in the probe score).
+# Suggested by the training-free assigner advisor (tools/assigner_advisor,
+# simulated predictions, report in configs/aitod_nwd/README.md "Tuning the
+# assigners"):
+_base_: ./_base_/rtmdet-p2_convnext-t-dinov3_12e.yaml
+
+model:
+  train_cfg:
+    assigner:
+      _delete_: true
+      type: RankingDynamicSoftLabelAssigner
+      topk: 13
+      rka_topk: 1
+      rka_prior_scale: 3.0
+      rka_calculator: {type: RBboxNWD2D, constant: 12.7}
+      iou_calculator: {type: RBboxOverlaps2D}

@@ -1,0 +1,18 @@
+# T1 / DSL with the advisor's suggestion: topk 13 -> 5 (fewer, better-fitting
+# positives; soft_center_radius and iou_weight were ties and stay 3.0).
+# Suggested by the training-free assigner advisor (tools/assigner_advisor,
+# simulated predictions, report in configs/aitod_nwd/README.md "Tuning the
+# assigners"):
+#   python tools/assigner_advisor/suggest_assigner.py \
+#       configs/aitod_nwd/convnext-t-dinov3_rtmdet-p2-12e-aitod.yaml --focus-size '<8'
+_base_: ./_base_/rtmdet-p2_convnext-t-dinov3_12e.yaml
+
+model:
+  train_cfg:
+    assigner:
+      _delete_: true
+      type: ChunkedDynamicSoftLabelAssigner
+      iou_calculator: {type: RBboxOverlaps2D}
+      topk: 5
+      soft_center_radius: 3.0
+      iou_weight: 3.0

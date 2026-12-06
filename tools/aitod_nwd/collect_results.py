@@ -41,6 +41,13 @@ ARMS = {
     'convnext-t-dinov3_rtmdet-p2-iou-rka-k3-12e-aitod': 'A5 RTMDet, IoU-RKA k3',
     'convnext-t-dinov3_rtmdet-p2-nwd-cost-dsl-12e-aitod': 'A6 RTMDet, NWD-cost DSL',
     'convnext-t-dinov3_rtmdet-p2-nwd-rka-k3-noign-12e-aitod': 'A7 RTMDet, NWD-RKA k3 no ignore',
+    'convnext-t-dinov3_rtmdet-p2-fh-iou-12e-aitod': 'H1 RTMDet, FastHungarian IoU',
+    'convnext-t-dinov3_rtmdet-p2-fh-nwd-12e-aitod': 'H2 RTMDet, FastHungarian NWD',
+    'convnext-t-dinov3_rtmdet-p2-fh-nwd-k3-12e-aitod': 'H3 RTMDet, FastHungarian NWD k3',
+    'convnext-t-dinov3_rtmdet-p2-tuned-dsl-12e-aitod': 'T1 RTMDet, advisor DSL',
+    'convnext-t-dinov3_rtmdet-p2-tuned-nwd-dsl-rka-12e-aitod': 'T2 RTMDet, advisor NWD-DSL-RKA',
+    'convnext-t-dinov3_rtmdet-p2-tuned-nwd-rka-12e-aitod': 'T3 RTMDet, advisor NWD-RKA',
+    'convnext-t-dinov3_rtmdet-p2-tuned-fh-12e-aitod': 'T4 RTMDet, advisor FastHungarian',
 }
 
 
@@ -50,14 +57,20 @@ def load_jsonl(path: str) -> list[dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def read_run(run_dir: str) -> dict | None:
-    """Test metrics and val curve of one run directory."""
+def read_test(run_dir: str, sub: str) -> dict[str, float]:
+    """The last test metrics written under ``<run>/<sub>/<ts>/<ts>.json``."""
     test: dict[str, float] = {}
-    for path in sorted(glob.glob(osp.join(run_dir, 'test', '*', '*.json'))):
+    for path in sorted(glob.glob(osp.join(run_dir, sub, '*', '*.json'))):
         with open(path) as f:
             data = json.load(f)
         if 'soda/mAP' in data:
             test = {k.removeprefix('soda/'): v for k, v in data.items() if k.startswith('soda/')}
+    return test
+
+
+def read_run(run_dir: str) -> dict | None:
+    """Test metrics (with NMS, and without it if tested) and val curve of one run directory."""
+    test = read_test(run_dir, 'test')
     curve: dict[int, float] = {}
     for path in sorted(glob.glob(osp.join(run_dir, '*', 'vis_data', 'scalars.json'))):
         for row in load_jsonl(path):
@@ -74,6 +87,7 @@ def read_run(run_dir: str) -> dict | None:
         arm=ARMS.get(config, config),
         seed=int(match.group(1)) if match else 0,
         test=test,
+        nonms=read_test(run_dir, 'test_nonms'),
         val_curve=dict(sorted(curve.items())),
     )
 
@@ -111,6 +125,16 @@ def build_markdown(runs: list[dict]) -> str:
                 row.append(f'{100 * v.mean():.1f} ± {50 * (v.max() - v.min()):.1f}')
             rows.append(row)
         out += [table(['run', 'seeds', *MAIN], rows), '']
+
+    nonms = [r for r in tested if r['nonms']]
+    if nonms:
+        out += ['## Test without NMS (AP x 100; with NMS in brackets)', '']
+        rows = [
+            [r['arm'], str(r['seed'])]
+            + [f'{fmt(r["nonms"].get(k))} ({fmt(r["test"].get(k))})' for k in MAIN]
+            for r in nonms
+        ]
+        out += [table(['run', 'seed', *MAIN], rows), '']
 
     out += ['## Per class (test, AP x 100)', '']
     rows = [
