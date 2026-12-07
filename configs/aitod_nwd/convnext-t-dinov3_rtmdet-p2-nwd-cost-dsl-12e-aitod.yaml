@@ -1,0 +1,18 @@
+# A6 / NWD-cost DSL: the paper's main idea ("NWD instead of IoU as the
+# assignment metric") applied inside DSL. NWD between the predicted box and
+# the GT replaces IoU in the DSL cost (-log term and class soft label) and in
+# dynamic k; the 3 NWD-nearest priors are extra candidates as in A2. The QFL
+# soft target and box weight of the chosen positives stay rotated IoU.
+_base_: ./_base_/rtmdet-p2_convnext-t-dinov3_12e.yaml
+
+model:
+  train_cfg:
+    assigner:
+      _delete_: true
+      type: NWDCostDynamicSoftLabelAssigner
+      topk: 13
+      rka_topk: 3
+      rka_prior_scale: 4.0
+      rka_calculator: {type: RBboxNWD2D, constant: 12.7}
+      iou_calculator: {type: RBboxNWD2D, constant: 12.7}
+      quality_calculator: {type: RBboxOverlaps2D}

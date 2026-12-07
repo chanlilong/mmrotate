@@ -1,0 +1,17 @@
+# F2 / paper NWD-RKA: F1 with the RPN assigner replaced by ranking assignment
+# on NWD, as in mmdet-aitod aitodv2_faster_r50_nwdrka_1x: each GT takes its
+# top-2 anchors by NWD as positives, anchors whose best NWD is < 0.3 are
+# negatives. The R-CNN stage keeps MaxIoU and there is no NWD-NMS, as in the
+# paper config. C = 12.7 (mean sqrt(w*h) of the train boxes; paper: 12.7).
+_base_: ./rotated-faster-rcnn-le90_r50_fpn_1x_aitod.yaml
+
+model:
+  train_cfg:
+    rpn:
+      assigner:
+        _delete_: true
+        type: RankingAssigner
+        topk: 2
+        neg_thr: 0.3
+        gpu_assign_thr: 512
+        iou_calculator: {type: RBboxNWD2D, constant: 12.7}

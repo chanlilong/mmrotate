@@ -1,0 +1,11 @@
+# H3 / FastHungarian one-to-few: H2 with match_times 3, so every GT takes the 3
+# distinct priors of minimum total cost (conflicts between GTs still resolved
+# optimally). More positives than H2, but no longer NMS-free. Separates "one
+# positive per GT" from "Hungarian conflict resolution" against H2 and NWD-RKA
+# (which also gives 3 positives, but by geometry alone).
+_base_: ./convnext-t-dinov3_rtmdet-p2-fh-nwd-12e-aitod.yaml
+
+model:
+  train_cfg:
+    assigner:
+      match_times: 3

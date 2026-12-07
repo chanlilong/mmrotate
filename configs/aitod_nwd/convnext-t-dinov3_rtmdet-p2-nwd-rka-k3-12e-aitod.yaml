@@ -1,0 +1,18 @@
+# A4 / NWD-RKA, top-3: every GT takes its 3 priors with the highest NWD
+# (point priors as 4x-stride boxes) as positives, whatever the predictions.
+# Priors whose best NWD is < 0.3 are negatives, the rest are ignored. The soft
+# target and box weight are the rotated IoU of the predicted box (an NWD
+# target lets negative-size boxes through, see configs/soda_dinov3).
+# top-3 is the paper RetinaNet setting (the RPN uses 2).
+_base_: ./_base_/rtmdet-p2_convnext-t-dinov3_12e.yaml
+
+model:
+  train_cfg:
+    assigner:
+      _delete_: true
+      type: RankingAssigner
+      topk: 3
+      neg_thr: 0.3
+      point_prior_scale: 4.0
+      iou_calculator: {type: RBboxNWD2D, constant: 12.7}
+      quality_calculator: {type: RBboxOverlaps2D}

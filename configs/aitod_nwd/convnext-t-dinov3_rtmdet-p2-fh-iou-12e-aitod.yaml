@@ -1,0 +1,22 @@
+# H1 / FastHungarian, IoU cost: one positive per GT by minimum total matching
+# cost (focal cls + 2 x (1 - rotated IoU) + size-normalised centre distance)
+# over each GT's 16 candidate priors by IoU with 4x-stride prior boxes (ties
+# broken by centre distance). Top-1 choices that collide are re-solved exactly
+# with the vendored Triton Hungarian kernel. Every other prior is a negative.
+# Evaluated with NMS and without it (run_experiments.sh nonms).
+_base_: ./_base_/rtmdet-p2_convnext-t-dinov3_12e.yaml
+
+model:
+  train_cfg:
+    assigner:
+      _delete_: true
+      type: FastHungarianAssigner
+      box_cost: iou
+      candidate_topk: 16
+      match_times: 1
+      repair: lsa
+      cls_weight: 2.0
+      box_weight: 2.0
+      center_weight: 1.0
+      point_prior_scale: 4.0
+      quality_calculator: {type: RBboxOverlaps2D}

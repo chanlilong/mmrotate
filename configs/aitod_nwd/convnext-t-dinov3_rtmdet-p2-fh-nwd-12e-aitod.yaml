@@ -1,0 +1,20 @@
+# H2 / FastHungarian, NWD cost: as H1 but the box term is 1 - NWD (C = 12.7,
+# the AI-TOD v2 mean sqrt(w*h)) and the candidates are each GT's 16 priors by
+# NWD with 4x-stride prior boxes, as NWD-RKA ranks them.
+_base_: ./_base_/rtmdet-p2_convnext-t-dinov3_12e.yaml
+
+model:
+  train_cfg:
+    assigner:
+      _delete_: true
+      type: FastHungarianAssigner
+      box_cost: nwd
+      nwd_constant: 12.7
+      candidate_topk: 16
+      match_times: 1
+      repair: lsa
+      cls_weight: 2.0
+      box_weight: 2.0
+      center_weight: 1.0
+      point_prior_scale: 4.0
+      quality_calculator: {type: RBboxOverlaps2D}

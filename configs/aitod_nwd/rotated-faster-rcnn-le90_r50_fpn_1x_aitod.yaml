@@ -1,0 +1,152 @@
+# F1 / paper baseline: Faster R-CNN R50-FPN on AI-TOD v2, as in the NWD-RKA
+# paper (Xu et al., ISPRS J. 2022, mmdet-aitod aitodv2_faster_r50_1x): horizontal
+# RPN anchors (scale 8, ratios 0.5/1/2, strides 4-64, so the smallest anchor is
+# 32 px), MaxIoU in the RPN (pos 0.7 / neg 0.3 / min_pos 0.3) and in the R-CNN
+# stage, 3000 proposals, SGD lr 0.01 with batch 2, 12 epochs (steps 8, 11).
+# The model is mmrotate's rotated Faster R-CNN (rotated R-CNN boxes on the
+# horizontal GTs, angle ~0), copied from
+# configs/rotated_faster_rcnn/rotated-faster-rcnn-le90_r50_fpn_1x_dota.py with
+# 8 classes. Differences from the paper: trained on train only (the paper uses
+# trainval), rotated-box evaluation with SODAMetric (AI-TOD bins).
+_base_:
+  - ../_base_/schedules/schedule_1x.py
+  - ../_base_/default_runtime.py
+  - ./_base_/ai-tod-v2_800.yaml
+
+model:
+  type: mmdet.FasterRCNN
+  data_preprocessor:
+    type: mmdet.DetDataPreprocessor
+    mean: [123.675, 116.28, 103.53]
+    std: [58.395, 57.12, 57.375]
+    bgr_to_rgb: true
+    pad_size_divisor: 32
+    boxtype2tensor: false
+  backbone:
+    type: mmdet.ResNet
+    depth: 50
+    num_stages: 4
+    out_indices: [0, 1, 2, 3]
+    frozen_stages: 1
+    norm_cfg: {type: BN, requires_grad: true}
+    norm_eval: true
+    style: pytorch
+    # torchvision://resnet50, stored locally
+    init_cfg: {type: Pretrained, checkpoint: /mnt/4TB/weights/torchvision/resnet50-0676ba61.pth}
+  neck:
+    type: mmdet.FPN
+    in_channels: [256, 512, 1024, 2048]
+    out_channels: 256
+    num_outs: 5
+  rpn_head:
+    type: mmdet.RPNHead
+    in_channels: 256
+    feat_channels: 256
+    anchor_generator:
+      type: mmdet.AnchorGenerator
+      scales: [8]
+      ratios: [0.5, 1.0, 2.0]
+      strides: [4, 8, 16, 32, 64]
+      use_box_type: true
+    bbox_coder:
+      type: DeltaXYWHHBBoxCoder
+      target_means: [0.0, 0.0, 0.0, 0.0]
+      target_stds: [1.0, 1.0, 1.0, 1.0]
+      use_box_type: true
+    loss_cls: {type: mmdet.CrossEntropyLoss, use_sigmoid: true, loss_weight: 1.0}
+    loss_bbox: {type: mmdet.SmoothL1Loss, beta: 0.1111111111111111, loss_weight: 1.0}
+  roi_head:
+    type: mmdet.StandardRoIHead
+    bbox_roi_extractor:
+      type: mmdet.SingleRoIExtractor
+      roi_layer: {type: RoIAlign, output_size: 7, sampling_ratio: 0}
+      out_channels: 256
+      featmap_strides: [4, 8, 16, 32]
+    bbox_head:
+      type: mmdet.Shared2FCBBoxHead
+      predict_box_type: rbox
+      in_channels: 256
+      fc_out_channels: 1024
+      roi_feat_size: 7
+      num_classes: 8
+      reg_predictor_cfg: {type: mmdet.Linear}
+      cls_predictor_cfg: {type: mmdet.Linear}
+      bbox_coder:
+        type: DeltaXYWHTHBBoxCoder
+        angle_version: le90
+        norm_factor: 2
+        edge_swap: true
+        target_means: [0.0, 0.0, 0.0, 0.0, 0.0]
+        target_stds: [0.1, 0.1, 0.2, 0.2, 0.1]
+      reg_class_agnostic: true
+      loss_cls: {type: mmdet.CrossEntropyLoss, use_sigmoid: false, loss_weight: 1.0}
+      loss_bbox: {type: mmdet.SmoothL1Loss, beta: 1.0, loss_weight: 1.0}
+  train_cfg:
+    rpn:
+      assigner:
+        type: mmdet.MaxIoUAssigner
+        pos_iou_thr: 0.7
+        neg_iou_thr: 0.3
+        min_pos_iou: 0.3
+        match_low_quality: true
+        ignore_iof_thr: -1
+        iou_calculator: {type: RBbox2HBboxOverlaps2D}
+      sampler:
+        type: mmdet.RandomSampler
+        num: 256
+        pos_fraction: 0.5
+        neg_pos_ub: -1
+        add_gt_as_proposals: false
+      allowed_border: 0
+      pos_weight: -1
+      debug: false
+    rpn_proposal:
+      nms_pre: 3000
+      max_per_img: 3000
+      # 5 levels x 3000 > mmcv's split_thr (10000), whose per-level branch fails
+      # under fp16 AMP; one offset-trick NMS call gives the same result.
+      nms: {type: nms, iou_threshold: 0.7, split_thr: 100000}
+      min_bbox_size: 0
+    rcnn:
+      assigner:
+        type: mmdet.MaxIoUAssigner
+        pos_iou_thr: 0.5
+        neg_iou_thr: 0.5
+        min_pos_iou: 0.5
+        match_low_quality: false
+        ignore_iof_thr: -1
+        iou_calculator: {type: RBbox2HBboxOverlaps2D}
+      sampler:
+        type: mmdet.RandomSampler
+        num: 512
+        pos_fraction: 0.25
+        neg_pos_ub: -1
+        add_gt_as_proposals: true
+      pos_weight: -1
+      debug: false
+  test_cfg:
+    rpn:
+      nms_pre: 3000
+      max_per_img: 3000
+      nms: {type: nms, iou_threshold: 0.7, split_thr: 100000}
+      min_bbox_size: 0
+    rcnn:
+      nms_pre: 3000
+      min_bbox_size: 0
+      score_thr: 0.05
+      # The paper's NMS IoU (0.5); 1500 is AI-TOD's maxDets.
+      nms: {type: nms_rotated, iou_threshold: 0.5}
+      max_per_img: 1500
+
+train_dataloader:
+  batch_size: 2
+  num_workers: 4
+train_cfg: {type: EpochBasedTrainLoop, max_epochs: 12, val_interval: 4}
+optim_wrapper:
+  type: AmpOptimWrapper
+  dtype: float16
+  optimizer: {type: SGD, lr: 0.01, momentum: 0.9, weight_decay: 0.0001}
+  clip_grad: {max_norm: 35, norm_type: 2}
+default_hooks:
+  checkpoint: {type: CheckpointHook, interval: 4, max_keep_ckpts: 1, save_last: true}
+randomness: {seed: 0, deterministic: false}

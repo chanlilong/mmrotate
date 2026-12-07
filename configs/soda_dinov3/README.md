@@ -67,6 +67,12 @@ in `work_dirs/soda_dinov3/false_alarms.md` and `fppi_recall.png`.
 
 ### Why the NWD assigners don't beat DSL
 
+> Follow-up on AI-TOD v2, the NWD paper's own benchmark: [`configs/aitod_nwd/README.md`](../aitod_nwd/README.md).
+> It reproduces the paper's gain on Faster R-CNN (+6.7 mAP) and finds the same tie between NWD-DSL-RKA and DSL on
+> RTMDet. It traces NWD-RKA's loss to the ignore band that `neg_thr` 0.3 leaves around each object (51 priors per
+> object on SODA-A, against 8 with IoU). With `neg_thr` 1.01, NWD-RKA top-3 was the best RTMDet arm on AI-TOD
+> (+0.5 mAP over DSL, one seed). The SODA-A NWD-RKA run below used 0.3.
+
 Both NWD assigners rank priors the same way: by NWD between the GT and a 4×-stride box around each prior. They
 differ in what the ranking decides:
 - **NWD-RKA** makes the top 9 the positives.

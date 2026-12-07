@@ -1,0 +1,11 @@
+# A7 / NWD-RKA, top-3, no ignore band: A4 with every non-positive prior a
+# negative (neg_thr above the NWD maximum of 1), as in DSL. NWD decays slowly,
+# so with neg_thr 0.3 about 27 priors per AI-TOD GT are not negative (3
+# positives, ~24 ignored and never trained as background), against ~6 with IoU.
+# This arm tests whether that ignore band is what costs A4 against IoU-RKA (A5).
+_base_: ./convnext-t-dinov3_rtmdet-p2-nwd-rka-k3-12e-aitod.yaml
+
+model:
+  train_cfg:
+    assigner:
+      neg_thr: 1.01

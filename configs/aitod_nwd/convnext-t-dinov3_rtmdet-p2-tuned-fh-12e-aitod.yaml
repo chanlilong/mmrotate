@@ -1,0 +1,24 @@
+# T4 / FastHungarian with the advisor's suggestion: IoU cost (score 0.578 vs
+# 0.561 for NWD), candidate_topk 16 -> 64 (the pruned matching then equals the
+# dense Hungarian matching for 96% of GTs instead of 83%), point_prior_scale 3,
+# one-to-one (NMS-free). Compare with H1 (same cost, 16 candidates, scale 4).
+# Suggested by the training-free assigner advisor (tools/assigner_advisor,
+# simulated predictions, report in configs/aitod_nwd/README.md "Tuning the
+# assigners"):
+_base_: ./_base_/rtmdet-p2_convnext-t-dinov3_12e.yaml
+
+model:
+  train_cfg:
+    assigner:
+      _delete_: true
+      type: FastHungarianAssigner
+      box_cost: iou
+      nwd_constant: 12.7
+      candidate_topk: 64
+      match_times: 1
+      repair: lsa
+      cls_weight: 2.0
+      box_weight: 2.0
+      center_weight: 1.0
+      point_prior_scale: 3.0
+      quality_calculator: {type: RBboxOverlaps2D}

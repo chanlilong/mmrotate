@@ -1,0 +1,17 @@
+# T3 / NWD-RKA with the advisor's suggestion: top-3, no ignore band
+# (neg_thr 1.01, as A7), point_prior_scale 4 -> 3.
+# Suggested by the training-free assigner advisor (tools/assigner_advisor,
+# simulated predictions, report in configs/aitod_nwd/README.md "Tuning the
+# assigners"):
+_base_: ./_base_/rtmdet-p2_convnext-t-dinov3_12e.yaml
+
+model:
+  train_cfg:
+    assigner:
+      _delete_: true
+      type: RankingAssigner
+      topk: 3
+      neg_thr: 1.01
+      point_prior_scale: 3.0
+      iou_calculator: {type: RBboxNWD2D, constant: 12.7}
+      quality_calculator: {type: RBboxOverlaps2D}

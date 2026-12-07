@@ -1,0 +1,80 @@
+# AI-TOD v2 (Xu et al., ISPRS J. 2022), YOLO layout, unpacked to
+#   /mnt/4TB/Datasets/ai-tod-v2/{images,labels}/{train,val,test}
+# 800x800 tiles, 8 classes, horizontal boxes (loaded as axis-aligned qboxes,
+# then rboxes, by AITODv2Dataset). YAML counterpart of
+# configs/soda_dinov3/_base_/soda-a_800.py.
+dataset_type: &dataset_type AITODv2Dataset
+data_root: &data_root /mnt/4TB/Datasets/ai-tod-v2/
+backend_args: null
+
+# Tiles are already 800x800: no resizing, so tiny objects keep their native
+# resolution (mean sqrt(w*h) is about 12.7 px).
+train_pipeline: &train_pipeline
+  - {type: mmdet.LoadImageFromFile, backend_args: null}
+  - {type: mmdet.LoadAnnotations, with_bbox: true, box_type: qbox}
+  - {type: ConvertBoxType, box_type_mapping: {gt_bboxes: rbox}}
+  - {type: mmdet.RandomFlip, prob: 0.75, direction: [horizontal, vertical, diagonal]}
+  - {type: mmdet.PackDetInputs}
+val_pipeline: &val_pipeline
+  - {type: mmdet.LoadImageFromFile, backend_args: null}
+  # No-op for the 800x800 tiles; sets the scale_factor the heads expect.
+  - {type: mmdet.Resize, scale_factor: 1.0, keep_ratio: true}
+  - {type: mmdet.LoadAnnotations, with_bbox: true, box_type: qbox}
+  - {type: ConvertBoxType, box_type_mapping: {gt_bboxes: rbox}}
+  - type: mmdet.PackDetInputs
+    meta_keys: [img_id, img_path, ori_shape, img_shape, scale_factor]
+
+train_dataloader:
+  batch_size: 8
+  num_workers: 8
+  persistent_workers: true
+  pin_memory: true
+  sampler: {type: DefaultSampler, shuffle: true}
+  batch_sampler: null
+  dataset:
+    type: *dataset_type
+    data_root: *data_root
+    ann_file: labels/train/
+    data_prefix: {img_path: images/train/}
+    img_size: [800, 800]
+    filter_cfg: {filter_empty_gt: true}
+    pipeline: *train_pipeline
+# val: learning curves during training; test: the final numbers (the AI-TOD v2
+# test split is fully annotated).
+val_dataloader:
+  batch_size: 8
+  num_workers: 8
+  persistent_workers: true
+  drop_last: false
+  sampler: {type: DefaultSampler, shuffle: false}
+  dataset:
+    type: *dataset_type
+    data_root: *data_root
+    ann_file: labels/val/
+    data_prefix: {img_path: images/val/}
+    img_size: [800, 800]
+    test_mode: true
+    pipeline: *val_pipeline
+test_dataloader:
+  batch_size: 8
+  num_workers: 8
+  persistent_workers: false
+  drop_last: false
+  sampler: {type: DefaultSampler, shuffle: false}
+  dataset:
+    type: *dataset_type
+    data_root: *data_root
+    ann_file: labels/test/
+    data_prefix: {img_path: images/test/}
+    img_size: [800, 800]
+    test_mode: true
+    pipeline: *val_pipeline
+
+# COCO-style AP@[.50:.95] with the AI-TOD size bins on sqrt(area):
+# very tiny (<8), tiny (8-16), small (16-32), medium (32-64). The official
+# AI-TOD bins start at 2 px; nothing in the labels is that small.
+val_evaluator: &evaluator
+  type: SODAMetric
+  scale_ranges: [[0, 8], [8, 16], [16, 32], [32, 64]]
+  scale_names: [vt, t, s, m]
+test_evaluator: *evaluator

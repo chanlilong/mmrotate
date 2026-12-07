@@ -10,6 +10,9 @@ for every candidate:
 | `assigner_search.py` | which of the probe's best candidates gives the best val mAP? | successive halving over short trainings, about 3 full-run equivalents for 6 candidates |
 | `AssignmentLogHook` + `assignment_log_report.py` | is an object the probe finds starved starved once, or for the whole run? | one training run with the hook in the config |
 
+Without any checkpoint, `tools/assigner_advisor/suggest_assigner.py` suggests DSL, NWD-DSL-RKA, NWD-RKA and
+FastHungarian settings from the config's data alone (simulated predictions); see its README.
+
 All numbers below are from SODA-A (`configs/soda_dinov3`, 800×800 patches, P2–P5 point priors). The model
 comparison is in `configs/soda_dinov3/README.md`.
 

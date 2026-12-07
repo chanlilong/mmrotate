@@ -1,0 +1,18 @@
+# A2 / NWD-DSL-RKA: DSL, plus each GT's 3 NWD-nearest priors (4x-stride boxes)
+# as extra candidates, so GTs that contain no prior centre still get
+# candidates. Cost, dynamic k and soft labels keep the rotated IoU.
+# The same assigner as configs/soda_dinov3/*-nwd-dsl-rka-6e-soda.yaml, with
+# C = 12.7, the mean sqrt(w*h) of the AI-TOD v2 train boxes
+# (tools/analysis_tools/nwd_constant.py; the paper's value is 12.7 too).
+_base_: ./_base_/rtmdet-p2_convnext-t-dinov3_12e.yaml
+
+model:
+  train_cfg:
+    assigner:
+      _delete_: true
+      type: RankingDynamicSoftLabelAssigner
+      topk: 13
+      rka_topk: 3
+      rka_prior_scale: 4.0
+      rka_calculator: {type: RBboxNWD2D, constant: 12.7}
+      iou_calculator: {type: RBboxOverlaps2D}
