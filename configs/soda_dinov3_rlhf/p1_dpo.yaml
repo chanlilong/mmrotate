@@ -1,0 +1,10 @@
+# P1: B1 + box-level DPO over every pair type (edit, delete, add, relabel), against
+# the frozen reference.
+_base_: ./_base_/rlhf_common.yaml
+
+model:
+  bbox_head:
+    pref:
+      objective: dpo
+      beta: 0.3
+      loss_weight: 0.5

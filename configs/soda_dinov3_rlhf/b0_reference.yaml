@@ -1,0 +1,4 @@
+# B0, the deployed model: plain SFT of convnext-t-dinov3_rtmdet-p2-6e-soda on the
+# SODA-A train split. Its checkpoint is what every RLHF arm starts from and uses as
+# the frozen reference. Any tuned checkpoint can also be tested with this config.
+_base_: ../soda_dinov3/convnext-t-dinov3_rtmdet-p2-6e-soda.yaml

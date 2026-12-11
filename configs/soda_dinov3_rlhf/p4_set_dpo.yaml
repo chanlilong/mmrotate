@@ -1,0 +1,11 @@
+# P4: B1 + set-level DPO: one sigmoid over the summed pair margins of an image
+# (approved set vs displayed AI set). An ablation of P1: one easy edit can saturate
+# the whole image.
+_base_: ./_base_/rlhf_common.yaml
+
+model:
+  bbox_head:
+    pref:
+      objective: set_dpo
+      beta: 0.3
+      loss_weight: 0.5

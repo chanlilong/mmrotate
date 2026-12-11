@@ -1,0 +1,8 @@
+# B1: SFT on the approved boxes only. Undecided boxes are ignore regions; deleted AI
+# boxes are ordinary background.
+_base_: ./_base_/rlhf_common.yaml
+
+model:
+  bbox_head:
+    pref:
+      objective: none

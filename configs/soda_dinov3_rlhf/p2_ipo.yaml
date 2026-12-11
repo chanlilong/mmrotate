@@ -1,0 +1,10 @@
+# P2: P1 with the IPO loss: the margin is regressed to 1 / (2 beta) instead of
+# pushed without bound, which limits overshoot on near-identical pairs.
+_base_: ./_base_/rlhf_common.yaml
+
+model:
+  bbox_head:
+    pref:
+      objective: ipo
+      beta: 0.3
+      loss_weight: 0.5
