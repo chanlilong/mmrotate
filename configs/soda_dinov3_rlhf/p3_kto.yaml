@@ -1,0 +1,11 @@
+# P3: B1 + KTO: boxes are judged one by one (desirable: chosen boxes, weight lambda_d;
+# undesirable: rejected and deleted boxes, weight lambda_u) instead of in pairs.
+_base_: ./_base_/rlhf_common.yaml
+
+model:
+  bbox_head:
+    pref:
+      objective: kto
+      beta: 0.3
+      loss_weight: 0.5
+      kto: {lambda_d: 1.0, lambda_u: 1.0, z0: zero, delete_as: undesirable}

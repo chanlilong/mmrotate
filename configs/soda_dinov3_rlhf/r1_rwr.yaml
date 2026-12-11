@@ -1,0 +1,12 @@
+# R1: B1 + reward-weighted regression on perturbed pre-NMS candidates. Reward =
+# rotated IoU to an approved box, minus a false-positive penalty, minus a penalty
+# for matching a deleted AI box. No reference model.
+_base_: ./_base_/rlhf_common.yaml
+
+model:
+  bbox_head:
+    pref:
+      objective: rwr
+      loss_weight: 0.5
+      rwr: {num_candidates: 128, num_samples: 4, noise: 0.1, tau: 0.2, iou_thr: 0.3,
+            fp_penalty: 0.5, del_penalty: 1.0, score_weight: 1.0}

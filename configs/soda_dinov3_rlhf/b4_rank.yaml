@@ -1,0 +1,9 @@
+# B4: B1 + pairwise score ranking (Bradley-Terry): every approved box should outscore
+# every deleted AI box of its image. No reference model.
+_base_: ./_base_/rlhf_common.yaml
+
+model:
+  bbox_head:
+    pref:
+      objective: rank
+      loss_weight: 0.5

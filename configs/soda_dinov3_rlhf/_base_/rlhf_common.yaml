@@ -1,0 +1,109 @@
+# Shared settings of every RLHF arm (b1 ... r1): preference post-training of the
+# SFT model convnext-t-dinov3_rtmdet-p2-6e-soda from annotator feedback.
+# Arms differ only in model.bbox_head.pref. See ../README.md.
+_base_: ../../soda_dinov3/convnext-t-dinov3_rtmdet-p2-6e-soda.yaml
+
+custom_imports:
+  imports: [mmrotate.rlhf]
+  allow_failed_imports: false
+
+# The SFT checkpoint (arm B0). The student starts from it and the frozen reference
+# is loaded from it; override both together:
+#   --cfg-options load_from=<b0.pth> model.ref_ckpt=<b0.pth>
+load_from: &sft work_dirs/b0_reference/epoch_6.pth
+
+model:
+  type: PrefRTMDet
+  ref_ckpt: *sft
+  # BatchNorm statistics stay those of the SFT model.
+  freeze_bn: true
+  bbox_head:
+    type: PrefRotatedRTMDetSepBNHead
+    pref:
+      objective: none
+
+data_root: &root /mnt/4TB/Datasets/soda-a/split_800/
+metainfo: &meta
+  classes: [airplane, helicopter, small-vehicle, large-vehicle, ship, container,
+            storage-tank, swimming-pool, windmill]
+  palette: [[165, 42, 42], [189, 183, 107], [0, 255, 0], [255, 0, 0], [138, 43, 226],
+            [255, 128, 0], [255, 0, 255], [0, 255, 255], [255, 193, 193]]
+
+# Every batch is half original training images (plain SFT, against forgetting) and
+# half feedback images. No transform may drop boxes: the two sides of a pair ride
+# through the pipeline together.
+train_dataloader:
+  _delete_: true
+  batch_size: 8
+  num_workers: 8
+  persistent_workers: true
+  pin_memory: true
+  sampler:
+    type: mmdet.MultiSourceSampler
+    batch_size: 8
+    source_ratio: [1, 1]
+    shuffle: true
+  dataset:
+    type: ConcatDataset
+    datasets:
+      - type: DOTADataset
+        metainfo: *meta
+        data_root: *root
+        ann_file: train/annfiles/
+        data_prefix: {img_path: train/images/}
+        img_suffix: jpg
+        filter_cfg: {filter_empty_gt: true}
+        pipeline:
+          - {type: mmdet.LoadImageFromFile, backend_args: null}
+          - {type: mmdet.LoadAnnotations, with_bbox: true, box_type: qbox}
+          - {type: ConvertBoxType, box_type_mapping: {gt_bboxes: rbox}}
+          - {type: mmdet.RandomFlip, prob: 0.75, direction: [horizontal, vertical, diagonal]}
+          - {type: mmdet.PackDetInputs}
+      - type: PrefDOTADataset
+        metainfo: *meta
+        # tools/rlhf/parquet_to_pref.py output; the feedback tiles are val patches.
+        ann_file: data/rlhf/pref.json
+        data_prefix: {img_path: /mnt/4TB/Datasets/soda-a/split_800/val/images/}
+        # Per pair type multipliers; deletions usually outnumber everything else.
+        type_weights: {edit: 1.0, delete: 1.0, add: 1.0, relabel: 1.0}
+        pipeline:
+          - {type: mmdet.LoadImageFromFile, backend_args: null}
+          - {type: mmdet.LoadAnnotations, with_bbox: true, box_type: qbox}
+          - {type: ConvertBoxType, box_type_mapping: {gt_bboxes: rbox}}
+          - {type: mmdet.RandomFlip, prob: 0.75, direction: [horizontal, vertical, diagonal]}
+          - {type: PackPrefDetInputs}
+
+# The feedback was collected on scene 00012, which is also in val_mini: keep it out
+# of the validation that picks checkpoints.
+val_dataloader:
+  dataset:
+    type: HoldoutDOTADataset
+    exclude_img_prefixes: ['00012__']
+
+# A short fine-tune at 1/10 of the SFT learning rate.
+train_cfg:
+  _delete_: true
+  type: IterBasedTrainLoop
+  max_iters: 2000
+  val_interval: 500
+
+param_scheduler:
+  - {type: LinearLR, start_factor: 0.1, by_epoch: false, begin: 0, end: 100}
+  - {type: CosineAnnealingLR, eta_min: 2.0e-6, by_epoch: false, begin: 100, end: 2000, T_max: 1900}
+
+# fp32: bf16 rounding is coarser than the early student-vs-reference logit shifts.
+optim_wrapper:
+  _delete_: true
+  type: OptimWrapper
+  optimizer: {type: AdamW, lr: 4.0e-5, weight_decay: 0.05}
+  paramwise_cfg: {norm_decay_mult: 0, bias_decay_mult: 0, bypass_duplicate: true}
+  clip_grad: {max_norm: 35, norm_type: 2}
+
+default_hooks:
+  logger: {type: LoggerHook, interval: 20}
+  checkpoint: {type: CheckpointHook, by_epoch: false, interval: 500, max_keep_ckpts: 1, save_last: true}
+
+log_processor:
+  type: LogProcessor
+  window_size: 50
+  by_epoch: false

@@ -1,0 +1,9 @@
+# B2: B1 + deleted AI boxes as explicit hard negatives (QFL target 0 at their points,
+# upweighted). The strongest baseline without a preference term.
+_base_: ./_base_/rlhf_common.yaml
+
+model:
+  bbox_head:
+    pref:
+      objective: none
+      hard_negative_weight: 5.0

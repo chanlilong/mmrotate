@@ -1,0 +1,10 @@
+# B3: B2 + KL distillation to the frozen reference at every point outside the pair
+# and ignore boxes (keeps the untouched regions where the SFT model left them).
+_base_: ./_base_/rlhf_common.yaml
+
+model:
+  bbox_head:
+    pref:
+      objective: none
+      hard_negative_weight: 5.0
+      distill_weight: 1.0
