@@ -67,6 +67,8 @@ log = logging.getLogger('api')
 
 #: variants kept ready (a variant is a spec and a few numbers; the model is shared)
 MAX_VARIANTS = 16
+#: an /embed slower than this is logged as a WARNING (a client waits on every tile)
+SLOW_EMBED_S = 30.0
 #: the widest PCA a fit keeps: wider than any head is worth serving
 MAX_FIT_DIM = 512
 #: cells sampled from each tile sent to ``/fit``
@@ -893,8 +895,12 @@ def make_router(get_service: Callable[[], SimilarityService]) -> APIRouter:
         decode_ms, embed_ms = (t1 - t0) * 1e3, (t2 - t1) * 1e3
         svc.timed(decode_ms + embed_ms)
         response.headers['Server-Timing'] = f'decode;dur={decode_ms:.1f}, embed;dur={embed_ms:.1f}'
-        log.debug(
-            'embed %dx%d %s: decode %.0f ms, embed %.0f ms, %d cells x %d',
+        # INFO, not DEBUG: a client stuck on one tile (qgis_annotations' "tile 19/20")
+        # could not tell a silent log from a request that never arrived
+        slow = (decode_ms + embed_ms) / 1e3 > SLOW_EMBED_S
+        log.log(
+            logging.WARNING if slow else logging.INFO,
+            'embed %dx%d %s: decode %.0f ms, embed %.0f ms, %d cells x %d%s',
             w,
             h,
             variant.spec.tag(),
@@ -902,6 +908,7 @@ def make_router(get_service: Callable[[], SimilarityService]) -> APIRouter:
             embed_ms,
             out.height * out.width,
             out.dim,
+            f' (slow: over {SLOW_EMBED_S:g} s)' if slow else '',
         )
         return out
 
