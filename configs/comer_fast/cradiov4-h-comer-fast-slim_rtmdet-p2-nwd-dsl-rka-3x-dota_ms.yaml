@@ -1,0 +1,18 @@
+# C-RADIOv4-H fast CoMer, step 3 (fastest): step 2 with 256 / 512-channel
+# stride 4 / 8 outputs instead of 1280. Without the 1280-channel stride 4 / 8
+# maps the plain neck fits again. On ViT-S / SODA-A narrowing the neck inputs
+# (384 -> 128 / 256) cost a further 2.5 mAP; this model has not been trained.
+_base_: ./cradiov4-h-comer-fast-lite_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml
+
+model:
+  backbone:
+    out_channels: [256, 512, 1280, 1280]
+  neck:
+    _delete_: true
+    type: mmdet.CSPNeXtPAFPN
+    in_channels: [256, 512, 1280, 1280]
+    out_channels: 256
+    num_csp_blocks: 3
+    expand_ratio: 0.5
+    norm_cfg: {type: SyncBN}
+    act_cfg: {type: SiLU}

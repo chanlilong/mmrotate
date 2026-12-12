@@ -1,0 +1,10 @@
+# Fast CoMer, step 4 with the exact ViT backward: every switch of
+# vits-dinov3-comer-fast-slim_rtmdet-p2-6e-soda.yaml except the straight-through
+# gradient. The ViT blocks are backpropagated (without gradient checkpointing),
+# so the CNN -> ViT injection gets its true gradient. On ViT-S the ViT backward
+# is a small part of the step.
+_base_: ./vits-dinov3-comer-fast-slim_rtmdet-p2-6e-soda.yaml
+
+model:
+  backbone:
+    vit_backward: exact

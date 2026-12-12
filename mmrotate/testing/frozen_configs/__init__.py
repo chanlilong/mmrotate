@@ -88,6 +88,19 @@ SNAPSHOTS: tuple[str, ...] = (
         'vits-dinov3-comer-slim_rtmdet-p2-6e-soda.yaml',
     ),
     *_folder(
+        'comer_fast',
+        'cradiov4-h-comer-fast-lite_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml',
+        'cradiov4-h-comer-fast-slim_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml',
+        'cradiov4-h-comer-fast_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml',
+        'vits-dinov3-comer-fast-amp_rtmdet-p2-6e-soda.yaml',
+        'vits-dinov3-comer-fast-lite-exactvit_rtmdet-p2-6e-soda.yaml',
+        'vits-dinov3-comer-fast-slim-exactvit_rtmdet-p2-6e-soda.yaml',
+        'vits-dinov3-comer-fast-slim_rtmdet-p2-6e-soda.yaml',
+        'vits-dinov3-comer-fast-ste_rtmdet-p2-6e-soda.yaml',
+        'vits-dinov3-comer-fast-tov-exactvit_rtmdet-p2-6e-soda.yaml',
+        'vits-dinov3-comer-fast-tov_rtmdet-p2-6e-soda.yaml',
+    ),
+    *_folder(
         'nwd_rka',
         'oriented-rcnn-le90_r50_fpn_nwd-rka-1x_dota.py',
         'rotated-retinanet-rbox-le90_r50_fpn_nwd-rka-1x_dota.py',
@@ -113,7 +126,7 @@ FULL: frozenset[str] = frozenset(
 # legitimately differ in a fork the tests are merged into, so the drift check
 # only covers these.
 FORK_CONFIG_DIRS: frozenset[str] = frozenset(
-    {'cradio', 'dcfl', 'soda_dinov3', 'comer_lite', 'nwd_rka'}
+    {'cradio', 'dcfl', 'soda_dinov3', 'comer_lite', 'comer_fast', 'nwd_rka'}
 )
 
 

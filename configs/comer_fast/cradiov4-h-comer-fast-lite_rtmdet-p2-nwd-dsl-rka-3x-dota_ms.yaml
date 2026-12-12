@@ -1,0 +1,8 @@
+# C-RADIOv4-H fast CoMer, step 2: step 1 with one extra CTI instead of four.
+# On ViT-S / SODA-A the same cut (with deform_ratio 0.5, which this model
+# already has) cost 0.8 mAP.
+_base_: ./cradiov4-h-comer-fast_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml
+
+model:
+  backbone:
+    extra_num: 1

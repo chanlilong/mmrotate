@@ -1,0 +1,30 @@
+# Fast CoMer, step 1 (same model as the baseline): the frozen ViT runs without
+# autograd and passes the gradient straight through, so there is no ViT
+# backward and no gradient checkpointing. Parameters, state-dict keys and the
+# forward pass are those of vits-dinov3-comer_rtmdet-p2-6e-soda.yaml; only the
+# gradient of the adapter parts in front of the ViT blocks is approximated.
+# The assigner, the head targets and the optimiser groups are exact, faster
+# drop-ins. See mmrotate/models/backbones/comer_fast/COMER_FAST.md.
+# Negative result: 33.8 test mAP against the baseline's 38.4, because the CNN ->
+# ViT injection gets a nearly useless gradient. Use the -exactvit configs.
+_base_: ../soda_dinov3/vits-dinov3-comer_rtmdet-p2-6e-soda.yaml
+
+model:
+  backbone:
+    type: TimmViTCoMerFast
+    vit_backward: identity
+    with_cp: false
+    vit_with_cp: false
+  bbox_head:
+    type: FastTargetsRotatedRTMDetSepBNHead
+  train_cfg:
+    assigner:
+      type: ChunkedDynamicSoftLabelAssigner
+
+# One optimiser group per (lr, weight decay) instead of one per parameter.
+custom_imports:
+  imports: [mmrotate.engine.optimizers]
+  allow_failed_imports: false
+
+optim_wrapper:
+  constructor: MergedGroupsOptimWrapperConstructor
