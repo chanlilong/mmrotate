@@ -4,6 +4,11 @@
 of a training step. With default arguments they are identical to `TimmViTCoMer` / `CRADIOv4CoMer` (same
 parameters, state dict and outputs; tested).
 
+On C-RADIOv4-H / SO400M the switches that are safe on ViT-S give only 1.2x, because the adapter and the neck run
+at the ViT's 1280 / 1152 channels. The **narrow adapter** (`adapter_dim`, [section below](#narrow-adapter-for-c-radiov4-h--so400m-adapter_dim))
+runs the whole CNN branch and the neck at 512 channels and makes the C-RADIOv4 step 1.9x faster than the CoMer
+low-memory config (1.6x faster than the full-width fast config).
+
 ## Result
 
 The target was a 10x faster training step. That is not reachable: the parts of the step that are not the
@@ -81,6 +86,7 @@ A 10x step would have to be faster than frozen ConvNeXt-T (ViT-S) or frozen ViTD
 | `tov_query: vit` | the CNN -> ViT injection is queried by the ViT tokens over the CNN pyramid (`InjectorToV`) instead of by all CNN tokens: 5.25x fewer queries, no ConvFFN | new | kept |
 | `extra_num: 1`, `deform_ratio: 0.5` | existing arguments | new | -0.8 mAP for +17% speed |
 | `out_channels: [...]` | narrower stride 4 / 8 outputs into the neck | new | -2.5 mAP on ViT-S; untested on ViT-H, where it matters most for speed |
+| `adapter_dim: 512` | the CNN branch, CNN-side interactions and outputs run at 512 channels; the ViT tokens are projected down where they meet them | new | recommended for C-RADIOv4-H / SO400M (1.6x over `fast`), see below |
 | `vit_backward: identity` | the frozen ViT blocks run under `no_grad` and pass the gradient straight through | same | **do not use**, see below |
 
 Outside the backbone the fast configs use three exact drop-ins that already existed or are new here:
@@ -126,11 +132,142 @@ C-RADIOv4-H, 4 x 1024², synthetic batches with 200 GTs per image, RTX 6000 Ada:
 
 Without any checkpointing all three configs run out of memory at batch 4 on the 46 GB card. On ViT-H the two
 large costs are the ViT backward and the 1280-channel neck inputs. The switches that kept the accuracy on ViT-S
-remove neither, so the safe recipe gains only 1.2x here; the larger factors need the narrower neck inputs, whose
-accuracy cost on ViT-H is unknown (on ViT-S, where the cut was from 384 to 128 / 256 channels, it was 2.5 mAP).
+remove neither, so the safe recipe gains only 1.2x here. The narrow adapter of the next section removes the
+neck cost and most of the adapter cost.
 
 ViT-H accuracy was not measured: these configs have not been trained. The ViT-S results are the only evidence
 for which switches are safe.
+
+## Narrow adapter for C-RADIOv4-H / SO400M (`adapter_dim`)
+
+The adapter and the neck of the full-width model run at the ViT's `embed_dim` (1280 for H, 1152 for SO400M)
+over all CNN tokens, which number 5.25x the ViT tokens. `out_channels` only narrows what reaches the neck.
+`adapter_dim: d` narrows the adapter itself:
+
+- the SPM, the level embeddings, the MRFPs, `CTI_toC`, the extra CTIs and the output norms are built at `d`
+  channels (the parent backbone builds them, with its own defaults, at `d` instead of `embed_dim`);
+- the ViT tokens are projected to `d` channels by one `nn.Linear(embed_dim, d)` at the patch embedding and one
+  after every interaction stage (`vit_down`, 5 layers, on ViT tokens only). The projection after stage i
+  feeds that stage's `CTI_toC` and extra CTIs, the `c2 + x` of stage i+1 and, after the last stage,
+  `add_vit_feature`;
+- the CNN -> ViT injection (`InjectorToV`, so `tov_query: vit` is required) keeps queries and output at the
+  ViT width and reads `d`-channel values (`value_proj: d -> d * deform_ratio`). Its gate starts at 0, so
+  the frozen ViT is untouched at initialisation;
+- the frozen ViT itself is unchanged. The neck gets `d` channels at every level, so a plain `CSPNeXtPAFPN`
+  replaces the checkpointed one.
+
+ViTDet does the same at the end of the ViT: its simple feature pyramid projects ViT-H's 1280 channels to 256
+before the FPN.
+
+### Speed
+
+One RTX 3090 (24 GB), 2 x 1024², synthetic batches with 200 GTs per image, bf16, random weights
+(`tools/comer_fast/profile_step.py`). Every row is the `fast` config (`tov-exactvit` recipe, adapter and ViT
+checkpoints, 4 extra CTIs) with the change in the first column; `outproj` keeps the adapter at full width and
+projects the four outputs to `d` channels (`out_channels: [d, d, d, d]`). The width sweep runs from the
+generated configs in `work_dirs/comer_fast/sweep/` (see Reproduce); the configs in `configs/comer_fast/` are
+`narrow512`, `narrow384` and `outproj512` for both models.
+
+| C-RADIOv4-H | s/step | speed-up | peak GB | trainable M |
+|---|---:|---:|---:|---:|
+| CoMer low-memory config (`configs/cradio`) | 2.91 | 1.0x | 19.9 | 224 |
+| `fast` (full width) | 2.54 | 1.15x | 17.4 | 221 |
+| `fast-slim` (256 / 512 at stride 4 / 8, 1 extra CTI) | 1.68 | 1.73x | 14.5 | 123 |
+| `outproj` 768 / 512 / 384 / 256 | 2.05 / 1.89 / 1.85 / 1.80 | 1.42x / 1.54x / 1.57x / 1.62x | 18.7 / 15.3 / 14.7 / 13.0 | 120 / 84 / 71 / 61 |
+| `narrow` 768 | 1.81 | 1.61x | 17.5 | 94 |
+| **`narrow` 512** | **1.56** | **1.86x** | 13.6 | 49 |
+| `narrow` 384 | 1.48 | 1.97x | 11.7 | 32 |
+| `narrow` 256 | 1.38 | 2.11x | 9.9 | 18 |
+
+| C-RADIOv4-SO400M | s/step | speed-up | peak GB | trainable M |
+|---|---:|---:|---:|---:|
+| CoMer low-memory config | 2.56 | 1.0x | 16.9 | 184 |
+| `fast` (full width, `cradiov4-so400m-comer-fast_...`) | 2.19 | 1.17x | 14.7 | 181 |
+| `outproj` 768 / 512 / 384 / 256 | 1.79 / 1.63 / 1.59 / 1.54 | 1.43x / 1.57x / 1.61x / 1.66x | 17.2 / 15.1 / 13.1 / 10.6 | 111 / 76 / 63 / 53 |
+| `narrow` 768 | 1.60 | 1.60x | 16.3 | 93 |
+| **`narrow` 512** | **1.35** | **1.90x** | 12.4 | 49 |
+| `narrow` 384 | 1.25 | 2.04x | 11.1 | 31 |
+| `narrow` 256 | 1.16 | 2.21x | 8.7 | 18 |
+
+The 3090 gives the same ratio for `fast` over the low-memory config as the RTX 6000 Ada table above (1.15x
+against 1.2x). Where the time goes, H, GPU ms per step:
+
+| ms per step | `fast` | `outproj` 512 | `narrow` 512 |
+|---|---:|---:|---:|
+| ViT blocks (forward + recompute + backward) | 1016 | 1024 | 1023 |
+| adapter (SPM, MRFP, CTIs) | 522 | 511 | 207 |
+| other backbone (projections, pyramid) | 71 | 43 | 26 |
+| neck | 784 | 142 | 142 |
+| head, assignment, loss, optimiser, EMA | 167 | 148 | 143 |
+| **GPU total** | **2560** | **1869** | **1542** |
+
+- Projecting the outputs removes the neck cost (784 -> 142 ms) and nothing else. Narrowing the adapter as well
+  removes 60% of the adapter cost on top, at the same neck width: `narrow` is 0.3 s per step faster than
+  `outproj` at every width and has 40% of its trainable parameters.
+- At 512 the frozen ViT is two thirds of the step. Below 512 there is little left to save: 512 -> 256 gains
+  0.18 s (H), against 0.98 s for 1280 -> 512.
+- The adapter checkpoints are now cheap: `narrow` 512 without them (`with_cp: false`) is 1.56 s instead of
+  1.60 s in the same run, at 18.2 GB instead of 14.6 GB. The remaining levers are in the ViT: its checkpoint
+  recompute (240 ms; `vit_with_cp: false` where memory allows) and injection at stages 3-4 only (no backward
+  through the early blocks), both untested with the narrow adapter.
+
+### How many channels the ViT tokens need
+
+PCA of the frozen ViT's spatial tokens at the points where `vit_down` projects them: 200 random 1024² DOTA
+crops (819k tokens per point), real C-RADIOv4 weights (`tools/comer_fast/feature_rank.py`). Fraction of the
+token variance kept by the best rank-`d` linear projection; "std." standardises every channel first, so a few
+large-norm channels cannot dominate.
+
+| C-RADIOv4-H, % variance | d = 128 | 256 | 384 | 512 | 768 |
+|---|---:|---:|---:|---:|---:|
+| patch embedding | 96.2 | 99.8 | 99.9 | 99.9 | 100.0 |
+| stage 1 (block 7) | 69.6 | 81.0 | 87.4 | 91.5 | 96.3 |
+| stage 2 (block 15) | 74.0 | 83.4 | 88.5 | 91.9 | 96.2 |
+| stage 3 (block 23) | 77.0 | 86.9 | 91.7 | 94.4 | 97.5 |
+| stage 4 (block 31), feeds the outputs | 81.9 | 90.8 | 94.5 | **96.5** | 98.6 |
+| stage 4, std. | 78.0 | 88.7 | 93.3 | 95.7 | 98.3 |
+
+| C-RADIOv4-SO400M, % variance | d = 128 | 256 | 384 | 512 | 768 |
+|---|---:|---:|---:|---:|---:|
+| patch embedding | 96.2 | 99.9 | 100.0 | 100.0 | 100.0 |
+| stage 1 (block 6) | 70.7 | 81.9 | 88.2 | 92.3 | 97.1 |
+| stage 2 (block 13) | 76.8 | 85.9 | 90.6 | 93.7 | 97.4 |
+| stage 3 (block 20) | 79.0 | 88.3 | 92.7 | 95.2 | 98.1 |
+| stage 4 (block 26), feeds the outputs | 89.3 | 94.9 | 97.1 | **98.3** | 99.4 |
+| stage 4, std. | 80.1 | 90.4 | 94.6 | 96.8 | 98.9 |
+
+The last-stage tokens, which reach every output level, keep 96-98% of their variance at 512 channels and
+fall below 95% at 384 (H) and 256 (both). The middle-stage tokens are spread over more directions (about 92%
+at 512), but they only feed the CNN branch through `CTI_toC`. PCA keeps the most variance, not the most
+detection information, and the learned projection is trained for the task, so this is a proxy, not a bound.
+
+### Accuracy proxy: ViT-S with a narrow adapter
+
+Not measured yet. `tools/comer_fast/run_narrow_proxy.sh` trains the ViT-S stand-ins on SODA-A (6 epochs,
+seed 0, NWD-DSL-RKA, `deform_ratio` 0.5): the full-width `tov-exactvit` recipe and the adapter narrowed from
+384 to 192 (2x, like 1280 -> 640) and to 128 (3x, like 1280 -> ~430), against the full CoMer reference
+`work_dirs/vits-dinov3-comer_rtmdet-p2-nwd-dsl-rka-6e-soda` (val subset 38.8 at epoch 6). That reference was
+trained with `deform_ratio` 0.5 although its config file says 1.0; test it with
+`--cfg-options model.backbone.deform_ratio=0.5`.
+
+Speed of the proxy configs (one RTX 3090, 8 x 800², synthetic batches):
+
+| ViT-S, NWD-DSL-RKA, `deform_ratio` 0.5 | s/step | speed-up | peak GB | trainable M |
+|---|---:|---:|---:|---:|
+| CoMer reference (`configs/soda_dinov3`) | 1.145 | 1.0x | 13.7 | 18.3 |
+| `tov-exactvit` (full width) | 0.746 | 1.53x | 21.2 | 18.0 |
+| `tov-exactvit-narrow192` | 0.568 | 2.02x | 13.9 | 7.1 |
+| `tov-exactvit-narrow128` | 0.500 | 2.29x | 11.4 | 4.5 |
+
+### Recommendation
+
+Provisional, until the ViT-S proxy is trained: **`adapter_dim: 512`** for both C-RADIOv4-H and SO400M
+(`cradiov4-{h,so400m}-comer-fast-narrow512_...`). It is the knee of the speed curve (1.86x / 1.90x over the
+low-memory config, and narrower widths save at most 0.2 s more), the last-stage ViT tokens keep 96-98% of
+their variance at that width, and 512 channels stay above the neck's 256-channel output. Use 384
+(`narrow384`) only if the proxy shows the narrower adapter costing nothing; prefer the narrow adapter over
+`outproj` at any width, since it is faster for the same neck input. The accuracy of the C-RADIOv4 narrow
+configs themselves has not been measured.
 
 ## The straight-through ViT backward does not work
 
@@ -198,4 +335,16 @@ python tools/comer_fast/grad_fidelity.py CONFIG --checkpoint epoch_6.pth --data-
 # train / test
 python tools/train.py configs/comer_fast/vits-dinov3-comer-fast-tov-exactvit_rtmdet-p2-6e-soda.yaml
 pytest tests/test_models/test_backbones/test_comer_fast.py tests/test_engine/test_optimizers
+
+# narrow adapter: speed of one width (here d = 256: 8 heads keep 16 value channels per head)
+python tools/comer_fast/profile_step.py \
+    configs/comer_fast/cradiov4-h-comer-fast-narrow512_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml \
+    --batch 2 --size 1024 --num-gts 200 --no-attribution --cfg-options model.backbone.adapter_dim=256 \
+    model.backbone.deform_num_heads=8 'model.neck.in_channels=[256,256,256,256]'
+# (outproj: start from ...-outproj512_... and set model.backbone.out_channels and model.neck.in_channels)
+# PCA of the frozen ViT tokens
+python tools/comer_fast/feature_rank.py /mnt/4TB/weights/nvidia/C-RADIOv4-H --arch vit_h \
+    --images /mnt/4TB/Datasets/dota/images/images --crops 200 --out work_dirs/comer_fast/rank_h.json
+# ViT-S / SODA-A accuracy proxy (reference test, 3 trainings, false alarms)
+tools/comer_fast/run_narrow_proxy.sh
 ```

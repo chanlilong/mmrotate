@@ -15,13 +15,16 @@ one cost of the training step and can be used on its own:
   (:class:`InjectorToV`), not with all CNN tokens.
 * ``out_channels``: per-level output widths, so the neck does not get
   ``embed_dim`` channels at stride 4.
+* ``adapter_dim``: the whole CNN branch (SPM, MRFP, CNN-side interactions,
+  outputs) runs at this width instead of the ViT's ``embed_dim``; the ViT
+  tokens are projected down where they meet it. Needs ``tov_query='vit'``.
 
 With the default arguments the backbones are identical to their parents (same
 parameters, same state-dict keys, same outputs).
 """
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -30,7 +33,13 @@ from torch import Tensor, nn
 
 from mmrotate.registry import MODELS
 
-from ..cradiov4.comer_modules import CTI_toC, deform_inputs
+from ..cradiov4.comer_modules import (
+    CTI_toC,
+    CTIBlock,
+    DeformInputs,
+    deform_inputs,
+    deform_inputs_only_one,
+)
 from ..cradiov4.vit_comer import CRADIOv4CoMer
 from ..timm_dinov3 import TimmViTCoMer
 from .modules import InjectorToV, to_autocast, use_amp_layer_norms
@@ -54,7 +63,15 @@ class CoMerFastMixin:
         tov_query: ``'cnn'`` (ViT-CoMer's ``CTI_toV``) or ``'vit'``
             (:class:`InjectorToV`).
         out_channels: Output width per level (strides 4/8/16/32). ``None``
-            keeps ``embed_dim`` everywhere.
+            keeps the adapter width everywhere.
+        adapter_dim: Width of the CNN branch and of the outputs. ``None``
+            keeps the ViT's ``embed_dim`` (the parent backbone). Otherwise
+            the ViT tokens are projected to ``adapter_dim`` (one linear layer
+            for the patch tokens and one after every interaction stage)
+            before they are added to the CNN tokens, and the CNN -> ViT
+            injection reads ``adapter_dim``-wide values. The frozen ViT keeps
+            its width. Needs ``tov_query='vit'`` on the stages with
+            ``use_CTI_toV``.
         **kwargs: Arguments of the parent backbone.
     """
 
@@ -66,13 +83,30 @@ class CoMerFastMixin:
         dedup_norm: bool = False,
         tov_query: str = 'cnn',
         out_channels: Sequence[int] | None = None,
+        adapter_dim: int | None = None,
         **kwargs: object,
     ) -> None:
         if vit_backward not in ('exact', 'identity'):
             raise ValueError(f'Unknown vit_backward {vit_backward!r}')
         if tov_query not in ('cnn', 'vit'):
             raise ValueError(f'Unknown tov_query {tov_query!r}')
+        # Read by ``_build_vit``, which the parent calls before it builds the adapter.
+        self._requested_adapter_dim = adapter_dim
         super().__init__(**kwargs)
+        # The parent built the adapter at ``vit.embed_dim``, which ``_build_vit``
+        # set to the adapter width; give the ViT its own width back.
+        self.adapter_dim: int = self.embed_dim
+        self.embed_dim = self.vit.embed_dim = self._vit_dim
+        narrow = self.adapter_dim != self.embed_dim
+        if narrow and tov_query != 'vit' and any(b.use_CTI_toV for b in self.interactions):
+            raise ValueError("adapter_dim needs tov_query='vit' (or no CTI_toV)")
+        self.vit_down: nn.ModuleList | None = None
+        if narrow:
+            self.vit_down = nn.ModuleList(
+                nn.Linear(self.embed_dim, self.adapter_dim)
+                for _ in range(len(self.interactions) + 1)
+            )
+            self.vit_down.apply(self._init_weights)
         if vit_backward == 'identity' and (not self.freeze_vit or kwargs.get('lora_cfg')):
             raise ValueError("vit_backward='identity' needs a frozen ViT without LoRA")
         self.vit_backward = vit_backward
@@ -93,10 +127,20 @@ class CoMerFastMixin:
         if amp_tokens:
             use_amp_layer_norms(self.interactions)
 
+    def _build_vit(self, vit_cfg: dict | None, with_cp: bool) -> nn.Module:
+        vit = super()._build_vit(vit_cfg, with_cp)
+        self._vit_dim = vit.embed_dim
+        if self._requested_adapter_dim is not None:
+            # The parent sizes every adapter module from ``vit.embed_dim``, with
+            # its own defaults (heads, ratios, ...). Restored in ``__init__``.
+            vit.embed_dim = self._requested_adapter_dim
+        return vit
+
     def _injector(self, old: nn.Module, init_values: float) -> InjectorToV:
         attn = old.attn
         new = InjectorToV(
             dim=self.embed_dim,
+            feat_dim=self.adapter_dim,
             num_heads=attn.n_heads,
             n_points=attn.n_points,
             n_levels=attn.n_levels,
@@ -110,7 +154,7 @@ class CoMerFastMixin:
         return new
 
     def _build_outputs(self, out_channels: Sequence[int] | None, norm_cfg: dict) -> None:
-        dim = self.embed_dim
+        dim = self.adapter_dim
         self.out_channels = list(out_channels) if out_channels is not None else [dim] * 4
         if len(self.out_channels) != 4:
             raise ValueError(f'out_channels needs 4 entries, got {self.out_channels}')
@@ -149,6 +193,54 @@ class CoMerFastMixin:
     def _cast(self, x: Tensor) -> Tensor:
         return to_autocast(x) if self.amp_tokens else x
 
+    def _narrow_stage(
+        self,
+        i: int,
+        x: Tensor,
+        xc: Tensor,
+        c: Tensor,
+        run_blocks: Callable[[Tensor], Tensor],
+        deform_inputs2: DeformInputs,
+        H: int,
+        W: int,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """:meth:`CTIBlock.forward` with the ViT tokens ``x`` at the ViT width
+        and their projection ``xc`` at the adapter width.
+
+        Returns the new ``x``, its projection and the CNN tokens.
+        """
+        layer: CTIBlock = self.interactions[i]
+        if layer.use_CTI_toV:
+            ref, shapes, starts = deform_inputs_only_one(x, H * 16, W * 16)
+            c = layer._mrfp(c, H, W)
+            n1, n2 = H * W * 4, H * W * 5
+            c = torch.cat([c[:, :n1], c[:, n1:n2] + xc, c[:, n2:]], dim=1)
+            x = layer.cti_tov(
+                query=x,
+                reference_points=ref,
+                feat=c,
+                spatial_shapes=shapes,
+                level_start_index=starts,
+                H=H,
+                W=W,
+            )
+        x = run_blocks(x)
+        xc = self._cast(self.vit_down[i + 1](x))
+        ref, shapes, starts = deform_inputs2
+        ctis = [layer.cti_toc] if layer.use_CTI_toC else []
+        ctis += list(layer.extra_CTIs or [])
+        for cti in ctis:
+            c = cti(
+                query=c,
+                reference_points=ref,
+                feat=xc,
+                spatial_shapes=shapes,
+                level_start_index=starts,
+                H=H,
+                W=W,
+            )
+        return x, xc, c
+
     def forward(self, x: Tensor) -> tuple[Tensor, ...]:
         in_h, in_w = x.shape[-2:]
         pad_h, pad_w = (-in_h) % 32, (-in_w) % 32
@@ -164,16 +256,24 @@ class CoMerFastMixin:
         num_skip = self.vit.num_skip
         prefix = [tokens[:, :num_skip]]
         x = self._cast(tokens[:, num_skip:])
-        bs, _, dim = x.shape
+        bs = x.shape[0]
+        dim = self.adapter_dim
+        # ViT tokens at the adapter width (the narrow adapter only).
+        xc = self._cast(self.vit_down[0](x)) if self.vit_down is not None else x
 
-        for layer, (start, end) in zip(self.interactions, self.interaction_indexes, strict=True):
+        stages = zip(self.interactions, self.interaction_indexes, strict=True)
+        for i, (layer, (start, end)) in enumerate(stages):
 
             def run_blocks(feat: Tensor, start: int = start, end: int = end) -> Tensor:
                 out = self._run_vit(torch.cat([prefix[0], feat], dim=1), start, end)
                 prefix[0] = out[:, :num_skip]
                 return self._cast(out[:, num_skip:])
 
-            x, c = layer(x, c, run_blocks, deform_inputs1, deform_inputs2, H, W)
+            if self.vit_down is None:
+                x, c = layer(x, c, run_blocks, deform_inputs1, deform_inputs2, H, W)
+                xc = x
+            else:
+                x, xc, c = self._narrow_stage(i, x, xc, c, run_blocks, deform_inputs2, H, W)
 
         n2, n3 = c2.size(1), c3.size(1)
         c2 = c[:, :n2].transpose(1, 2).reshape(bs, dim, H * 2, W * 2)
@@ -183,7 +283,7 @@ class CoMerFastMixin:
             c1 = self.up(c2) + c1
 
         if self.add_vit_feature:
-            x3 = x.transpose(1, 2).reshape(bs, dim, H, W)
+            x3 = xc.transpose(1, 2).reshape(bs, dim, H, W)
             x2 = F.interpolate(x3, scale_factor=2, mode='bilinear', align_corners=False)
             x4 = F.interpolate(x3, scale_factor=0.5, mode='bilinear', align_corners=False)
             c2, c3, c4 = c2 + x2, c3 + x3, c4 + x4

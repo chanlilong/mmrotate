@@ -178,20 +178,89 @@ def test_cradio_fast_small() -> None:
     assert _missing_grads(model) == []
 
 
+def test_adapter_dim_outputs_and_grads() -> None:
+    model = TimmViTCoMerFast(
+        model_name=VITS,
+        adapter_dim=96,
+        out_channels=[48, 96, 96, 96],
+        extra_num=1,
+        **dict(FAST, vit_backward='exact'),
+        **SMALL,
+    ).train()
+    _open_gates(model)
+    # the ViT keeps its width, the CNN branch runs at adapter_dim
+    assert (model.embed_dim, model.vit.embed_dim, model.adapter_dim) == (384, 384, 96)
+    assert model.spm.fc2.out_channels == 96 and model.level_embed.shape == (3, 96)
+    assert len(model.vit_down) == len(model.interactions) + 1
+    injector = model.interactions[0].cti_tov
+    assert injector.attn.value_proj.in_features == 96
+    assert injector.attn.sampling_offsets.in_features == 384
+    assert injector.attn.output_proj.out_features == 384
+    outs = model(torch.randn(2, 3, 112, 144))
+    assert [o.shape[1] for o in outs] == [48, 96, 96, 96]
+    assert [tuple(o.shape[-2:]) for o in outs] == [(28, 36), (14, 18), (7, 9), (4, 5)]
+    sum(o.sum() for o in outs).backward()
+    assert _missing_grads(model) == []
+
+
+def test_adapter_dim_equal_to_embed_dim_is_the_default() -> None:
+    ref = TimmViTCoMer(VITS, **SMALL)
+    fast = TimmViTCoMerFast(model_name=VITS, adapter_dim=384, **SMALL)
+    assert fast.vit_down is None
+    fast.load_state_dict(ref.state_dict())
+
+
+def test_adapter_dim_needs_vit_query() -> None:
+    with pytest.raises(ValueError, match='adapter_dim'):
+        TimmViTCoMerFast(model_name=VITS, adapter_dim=96, **SMALL)
+    # without any CNN -> ViT injection there is nothing to query
+    TimmViTCoMerFast(model_name=VITS, adapter_dim=96, use_CTI_toV=False, **SMALL)
+
+
+def test_narrow_injector_starts_as_identity() -> None:
+    injector = InjectorToV(dim=64, feat_dim=32, num_heads=4, deform_ratio=0.5)
+    H, W = 4, 6
+    query = torch.randn(1, H * W, 64)
+    feat = torch.randn(1, 21 * H * W // 4, 32)
+    shapes = torch.tensor([(2 * H, 2 * W), (H, W), (H // 2, W // 2)])
+    assert torch.equal(injector(query, None, feat, shapes, None, H, W), query)
+    nn.init.constant_(injector.gamma, 1.0)
+    assert injector(query, None, feat, shapes, None, H, W).shape == query.shape
+
+
+def test_cradio_narrow_small() -> None:
+    model = CRADIOv4CoMerFast(
+        vit_cfg=dict(embed_dim=32, depth=4, num_heads=2, mlp_ratio=2.0, max_img_size=128),
+        interaction_indexes=[[0, 0], [1, 1], [2, 2], [3, 3]],
+        deform_num_heads=4,
+        extra_num=1,
+        adapter_dim=16,
+        **FAST,
+        **SMALL,
+    ).train()
+    _open_gates(model)
+    outs = model(torch.randn(1, 3, 64, 96))
+    assert [tuple(o.shape[1:]) for o in outs] == [(16, 16, 24), (16, 8, 12), (16, 4, 6), (16, 2, 3)]
+    sum(o.sum() for o in outs).backward()
+    assert _missing_grads(model) == []
+
+
 SUB = 'comer_fast'
 CONFIGS = frozen_names(SUB)
 SODA = [n for n in CONFIGS if n.startswith('vits-')]
 BASELINE = 'soda_dinov3/vits-dinov3-comer_rtmdet-p2-6e-soda.yaml'
+NWD_BASELINE = 'soda_dinov3/vits-dinov3-comer_rtmdet-p2-nwd-dsl-rka-6e-soda.yaml'
 
 
 def test_configs_found() -> None:
     real = sorted(p.name for p in real_config_dir(SUB).glob('*.yaml'))
-    assert real == CONFIGS and len(SODA) == 7
+    assert real == CONFIGS and len(SODA) == 10
 
 
 @pytest.mark.parametrize('name', SODA)
 def test_soda_config_differs_from_baseline_only_in_speed_switches(name: str) -> None:
-    cfg, base = real_config(f'{SUB}/{name}'), real_config(BASELINE)
+    nwd = 'nwd-dsl-rka' in name
+    cfg, base = real_config(f'{SUB}/{name}'), real_config(NWD_BASELINE if nwd else BASELINE)
     for key in ('test_cfg', 'data_preprocessor'):
         assert cfg.model[key] == base.model[key], key
     for key in ('param_scheduler', 'train_cfg', 'train_dataloader'):
@@ -199,14 +268,18 @@ def test_soda_config_differs_from_baseline_only_in_speed_switches(name: str) -> 
     # exact drop-ins: same head / assigner / optimiser arguments under faster types
     head, assigner = dict(cfg.model.bbox_head), dict(cfg.model.train_cfg.assigner)
     assert head.pop('type') == 'FastTargetsRotatedRTMDetSepBNHead'
-    assert assigner.pop('type') == 'ChunkedDynamicSoftLabelAssigner'
     assert head == {k: v for k, v in base.model.bbox_head.items() if k != 'type'}
-    assert assigner == {k: v for k, v in base.model.train_cfg.assigner.items() if k != 'type'}
+    if nwd:  # RankingDynamicSoftLabelAssigner is already chunked
+        assert assigner == dict(base.model.train_cfg.assigner)
+    else:
+        assert assigner.pop('type') == 'ChunkedDynamicSoftLabelAssigner'
+        assert assigner == {k: v for k, v in base.model.train_cfg.assigner.items() if k != 'type'}
     optim = dict(cfg.optim_wrapper)
     assert optim.pop('constructor') == 'MergedGroupsOptimWrapperConstructor'
     assert optim == dict(base.optim_wrapper)
     neck, base_neck = dict(cfg.model.neck), dict(base.model.neck)
-    assert neck.pop('in_channels') == cfg.model.backbone.get('out_channels', [384] * 4)
+    width = cfg.model.backbone.get('adapter_dim', 384)
+    assert neck.pop('in_channels') == cfg.model.backbone.get('out_channels', [width] * 4)
     base_neck.pop('in_channels')
     assert neck == base_neck
     backbone = cfg.model.backbone

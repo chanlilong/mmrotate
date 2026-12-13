@@ -1,0 +1,20 @@
+# More aggressive narrow adapter: adapter_dim 384 instead of the recommended 512
+# (cradiov4-h-comer-fast-narrow512_...). Only ~6% faster than 512
+# (1.48 s/step on one RTX 3090, batch 2 x 1024²), because the frozen ViT's
+# forward + backward is already two thirds of the step at 512.
+# 12 deformable heads: 384 * 0.5 / 12 = 16 value channels per head.
+_base_: ./cradiov4-h-comer-fast_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml
+
+model:
+  backbone:
+    adapter_dim: 384
+    deform_num_heads: 12
+  neck:
+    _delete_: true
+    type: mmdet.CSPNeXtPAFPN
+    in_channels: [384, 384, 384, 384]
+    out_channels: 256
+    num_csp_blocks: 3
+    expand_ratio: 0.5
+    norm_cfg: {type: SyncBN}
+    act_cfg: {type: SiLU}

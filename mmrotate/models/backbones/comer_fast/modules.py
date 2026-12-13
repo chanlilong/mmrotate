@@ -68,6 +68,11 @@ class InjectorToV(nn.Module):
 
     Called like ``CTI_toV``; ``reference_points`` is ignored, the reference
     points are the centres of the ViT grid.
+
+    ``feat_dim`` is the width of the CNN tokens when it differs from the ViT
+    width ``dim`` (the narrow adapter, ``adapter_dim``): the value projection
+    then maps ``feat_dim`` to ``feat_dim * deform_ratio``, and the sampling
+    offsets, attention weights and output projection work on ``dim``.
     """
 
     def __init__(
@@ -81,19 +86,28 @@ class InjectorToV(nn.Module):
         init_values: float = 0.0,
         with_cp: bool = False,
         msda_backend: str = 'auto',
+        feat_dim: int | None = None,
     ) -> None:
         super().__init__()
+        feat_dim = dim if feat_dim is None else feat_dim
         self.with_cp = with_cp
         self.query_norm = norm_layer(dim)
-        self.feat_norm = norm_layer(dim)
+        self.feat_norm = norm_layer(feat_dim)
         self.attn = MSDeformAttn(
-            d_model=dim,
+            d_model=feat_dim,
             n_levels=n_levels,
             n_heads=num_heads,
             n_points=n_points,
             ratio=deform_ratio,
             backend=msda_backend,
         )
+        if feat_dim != dim:
+            # Queries and output at the ViT width; values at the CNN width.
+            attn = self.attn
+            attn.sampling_offsets = nn.Linear(dim, attn.sampling_offsets.out_features)
+            attn.attention_weights = nn.Linear(dim, attn.attention_weights.out_features)
+            attn.output_proj = nn.Linear(attn.output_proj.in_features, dim)
+            attn._reset_parameters()
         self.gamma = nn.Parameter(init_values * torch.ones(dim), requires_grad=True)
 
     def forward(
