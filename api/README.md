@@ -234,7 +234,7 @@ again, then int8. A detector has more to offer:
 
 | Option (`--sim-*` flag) | Values | When not given |
 |---|---|---|
-| `source` | `backbone`, `neck`, `head_cls`, `head_reg` (the final tower features, i.e. the predictors' input), `head_cls@I` / `head_reg@I` (the I-th stacked conv), or several joined with `+` | the default's (`head_cls`) |
+| `source` | `backbone`, `neck`, `head_cls`, `head_reg` (the final tower features, i.e. the predictors' input), `head_cls@I` / `head_reg@I` (the I-th stacked conv), `embed` (the model's own dense embedding, see below), or several joined with `+` | the default's (`head_cls`; `embed` for a model that has one) |
 | `levels` | pyramid indices, e.g. `0,1`, or `all` | the source's natural reading, see below |
 | `fusion` | `concat`, `mean` (equal channels only), `single` | the source's natural reading |
 | `level_norm` | `l2` (each level unit length before fusing, so no level dominates by magnitude), `none` | `l2` |
@@ -251,6 +251,16 @@ again, then int8. A detector has more to offer:
 - A model whose head has no recognised classification predictor falls back to the base,
   the mean of the neck levels.
 - When you give `--sim-*` flags without a profile, they apply on top of the base column.
+
+**`embed`: a model trained to be pooled over boxes.** A detector trained with
+`mmrotate.roi_contrast` (`configs/soda_dinov3_roi_contrast/README.md`) carries a dense embedding
+head: the class towers of every pyramid level, fused and projected to one non-negative map.
+Such a model offers the source `embed` (one level), and serves it by default. Its entry in
+`/health` `offers.sources` also says what a client that pools boxes off the grid should know:
+`trained_out_strides` (the grid strides the boxes were pooled at in training),
+`default_out_stride`, and `box_pooling` (`type`, GeM `p`, `roi_size`, `sampling_ratio`).
+qgis_annotations' *Box vectors* do exactly that pooling, so they can be set to match. A model
+without the head does not list the source and refuses a request for it.
 
 How fusion works:
 
