@@ -1,0 +1,6 @@
+# F: the unchanged detector config, started from the pre-trained checkpoint P. The only
+# difference from the baseline run is how the neck and class towers start (the embedding
+# head's weights in the checkpoint are not used).
+_base_: ../soda_dinov3/convnext-t-dinov3_rtmdet-p2-6e-soda.yaml
+
+load_from: work_dirs/soda_dinov3_roi_contrast/convnext-t-dinov3_rtmdet-p2-6e-soda_pretrain/epoch_6.pth

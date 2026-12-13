@@ -1,0 +1,22 @@
+# P: contrastive pre-training (SupCon + SSL on rotated RoIs) of the ConvNeXt-T SODA-A
+# detector, 6 epochs. There is no detection loss, so the validation loop scores the box
+# embedding instead of the boxes: every epoch, on val_mini, is the class of a ground-truth
+# box the nearest class prototype (retrieval/top1) or among the three nearest
+# (retrieval/top3)? The checkpoint hook keeps the best retrieval/top1 next to the last epoch.
+_base_: ./_base_/convnext-t-dinov3_rtmdet-p2_roi-contrast.yaml
+
+model:
+  det_loss_weight: 0.0
+
+val_evaluator:
+  _delete_: true
+  type: BoxRetrievalMetric
+# tools/test.py with this config reports the same on the test split.
+test_evaluator:
+  _delete_: true
+  type: BoxRetrievalMetric
+
+default_hooks:
+  checkpoint:
+    save_best: retrieval/top1
+    rule: greater

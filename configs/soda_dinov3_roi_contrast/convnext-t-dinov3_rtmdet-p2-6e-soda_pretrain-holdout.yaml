@@ -1,0 +1,9 @@
+# H: as P, with three classes held out of SupCon: helicopter (1), large-vehicle (3) and
+# windmill (8). Their boxes only take part in the self-supervised term, like unlabelled
+# objects. Box retrieval on these classes is the never-before-seen-class check of GUIDE.md.
+_base_: ./convnext-t-dinov3_rtmdet-p2-6e-soda_pretrain.yaml
+
+model:
+  embed_head:
+    loss:
+      ignore_classes: [1, 3, 8]

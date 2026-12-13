@@ -1,0 +1,62 @@
+# The ConvNeXt-T SODA-A detector wrapped for RoI-contrastive training (mmrotate.roi_contrast).
+# Nothing of the wrapped config changes but model.type: its backbone (frozen), neck, head,
+# data, schedule and optimizer are inherited. Children set model.det_loss_weight:
+#   0  contrastive pre-training (../*_pretrain.yaml)
+#   1  detection + contrastive  (../*_joint.yaml)
+# Any other single-stage config is wrapped the same way; tools/roi_contrast/train.py does
+# it without a config file. See ../README.md.
+_base_: ../../soda_dinov3/convnext-t-dinov3_rtmdet-p2-6e-soda.yaml
+
+custom_imports:
+  imports: [mmrotate.roi_contrast]
+  allow_failed_imports: false
+
+model:
+  type: RoIContrastDetector
+  det_loss_weight: 0.0
+  embed_head:
+    # The class towers of all four levels (strides 4 / 8 / 16 / 32), side by side at
+    # stride 4, then 1x1 conv -> BN -> ReLU: the dense embedding a service sends as cells.
+    source: head_cls
+    out_channels: 128
+    # Grid strides the boxes are pooled at, one drawn per view: every stride an admin
+    # can pick in the qgis_annotations Tune page is a trained one.
+    pool_strides: [4, 8, 16]
+    # As qgis_annotations pools a box: rotated RoI align 7 x 7, 2 x 2 samples, then GeM.
+    roi: {roi_size: 7, sampling_ratio: 2, pooling: gem, p: 3.0, learn_p: true}
+    # Only the losses see the projector's output; the box vector before it is indexed.
+    projector: {hidden: 2048, out: 128}
+    sampling:
+      max_per_image: 48
+      max_per_class: 12      # a car park cannot fill the batch
+      num_jitter: 1          # loosely drawn copies of each box (FSCE), kept at IoU >= 0.7
+      jitter_scale: 0.2
+      jitter_shift: 0.15
+      jitter_angle: 15.0
+      min_iou: 0.7
+    views:                   # the second view, made on the GPU
+      rot90: true
+      flip: true
+      scale: [0.8, 1.25]
+      brightness: 0.2
+      contrast: 0.2
+      gamma: 0.2
+      blur_prob: 0.3
+      noise_std: 0.02
+      noise_prob: 0.3
+      speckle_prob: 0.0      # > 0 for SAR
+    loss:
+      lambda_sup: 0.5        # L = 0.5 SupCon + 0.5 instance InfoNCE (GUIDE.md step 5)
+      temperature: 0.1
+      class_averaging: true  # BCL's class-averaged denominator; no prototypes
+      iou_weighted: true
+      ignore_classes: []     # class indices kept out of SupCon (held-out classes)
+    memory: {size: 8192, start_iter: 1000}
+
+optim_wrapper:
+  paramwise_cfg:
+    custom_keys:
+      embed_head.pool.p: {decay_mult: 0.0}   # the GeM exponent is not a weight
+
+# With det_loss_weight 0 the box branch gets no gradient.
+find_unused_parameters: true

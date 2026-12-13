@@ -1,0 +1,14 @@
+# J: detection and the contrastive loss together, started from P. A plain fine-tune (F)
+# moves the class towers away from the embedding head; this run keeps them together, so
+# one checkpoint serves both /detect and /embed. Validation reports the detection metric
+# and the box embedding's (retrieval/top1, retrieval/top3).
+_base_: ./_base_/convnext-t-dinov3_rtmdet-p2_roi-contrast.yaml
+
+load_from: work_dirs/soda_dinov3_roi_contrast/convnext-t-dinov3_rtmdet-p2-6e-soda_pretrain/epoch_6.pth
+
+model:
+  det_loss_weight: 1.0
+
+val_evaluator:
+  - type: SODAMetric
+  - type: BoxRetrievalMetric
