@@ -7,7 +7,9 @@ Where the features come from (:class:`FeatureSpec`):
 - ``neck``: the neck's pyramid (e.g. ``CSPNeXtPAFPN``);
 - ``head_cls`` / ``head_reg``: the input of the head's classification / regression
   predictor on every level, i.e. the output of the last cls / reg conv tower layer;
-- ``head_cls@I`` / ``head_reg@I``: the output of the I-th stacked conv of that tower.
+- ``head_cls@I`` / ``head_reg@I``: the output of the I-th stacked conv of that tower;
+- ``embed``: the model's own dense embedding, for a detector trained with one
+  (``mmrotate.roi_contrast``): one level, non-negative, made to be pooled over boxes.
 
 Several sources can be joined with ``+`` (``head_cls+head_reg``). The selected levels are
 resampled to one ``out_stride`` (area pooling for finer levels, bilinear for coarser ones),
@@ -28,7 +30,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-SOURCES = ('backbone', 'neck', 'head_cls', 'head_reg')
+SOURCES = ('backbone', 'neck', 'head_cls', 'head_reg', 'embed')
 FUSIONS = ('concat', 'mean', 'single')
 PROJECTIONS = ('none', 'center', 'pca')
 DTYPES = ('int8', 'float16', 'float32')
@@ -146,12 +148,29 @@ def default_spec(model: nn.Module) -> FeatureSpec:
     measured with ``tools/similarity/suggest_api_hyperparameters.py`` (score 0.92-0.95
     against 0.57-0.71 for the neck mean; see api/README.md). Models without a recognised
     classification predictor fall back to the mean of the neck levels.
+
+    A model with a dense embedding head (the ``embed`` source) gets the same default: on
+    SODA-A its trained map ranked boxes worse than its own ``head_cls`` level 0 (MAP@R 0.26
+    against 0.80; configs/soda_dinov3_roi_contrast/README.md). ``embed`` is served on request.
     """
     try:
         FeatureExtractor(model)._head_targets(('head_cls', None))
     except ValueError:
         return FeatureSpec()
     return FeatureSpec(source='head_cls', fusion='single', levels=(0,))
+
+
+def embed_info(model: nn.Module) -> dict | None:
+    """What a model says about its dense embedding (the ``embed`` source), or None.
+
+    ``default_out_stride``, ``trained_out_strides`` and ``box_pooling`` (how the boxes
+    were pooled in training: a client that pools boxes off the grid should pool alike).
+    """
+    head = getattr(model, 'embed_head', None)
+    describe = getattr(head, 'describe', None)
+    if describe is None or not hasattr(model, 'embed_from_feats'):
+        return None
+    return dict(describe())
 
 
 def natural_reading(source: str) -> dict:
@@ -166,7 +185,7 @@ def natural_reading(source: str) -> dict:
     if len(parts) > 1:
         return {'levels': (0,), 'fusion': 'concat'}
     name = parts[0][0]
-    if name.startswith('head'):
+    if name.startswith('head') or name == 'embed':
         return {'levels': (0,), 'fusion': 'single'}
     if name == 'neck':
         return {'levels': None, 'fusion': 'mean'}
@@ -283,13 +302,20 @@ class FeatureExtractor:
         if 'backbone' in names:
             out['backbone'] = _as_list(feats)
         head_parts = [p for p in parts if p[0].startswith('head')]
-        if 'neck' not in names and not head_parts:
+        if not names & {'neck', 'embed'} and not head_parts:
             return out
         if getattr(model, 'with_neck', False) or getattr(model, 'neck', None) is not None:
             feats = model.neck(feats)
         neck = _as_list(feats)
         if 'neck' in names:
             out['neck'] = neck
+        if 'embed' in names:
+            if embed_info(model) is None:
+                raise ValueError(
+                    f'{type(model).__name__} has no dense embedding head: the "embed" source '
+                    'needs a model trained with one (mmrotate.roi_contrast)'
+                )
+            out['embed'] = list(model.embed_from_feats(tuple(neck), tuple(inputs.shape[-2:])))
         if not head_parts:
             return out
 

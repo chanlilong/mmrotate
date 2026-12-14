@@ -54,6 +54,7 @@ from .features import (
     batch_inputs,
     default_spec,
     dequantize,
+    embed_info,
     fuse,
     natural_reading,
     postprocess,
@@ -544,6 +545,9 @@ class SimilarityService:
                 if not levels:
                     continue
                 entry: dict = {'name': source, 'levels': levels}
+                if source == 'embed':
+                    # Strides it was trained at and how its boxes were pooled.
+                    entry.update(embed_info(lm.model) or {})
                 if source.startswith('head'):
                     towers = self.extractor._tower((source, None))
                     if towers:

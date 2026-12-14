@@ -1,0 +1,22 @@
+# C: the baseline trained for 12 epochs instead of 6. Pre-training (6) + fine-tuning (6)
+# sees the data twice; this control tells a gain from pre-training apart from a gain from
+# training longer.
+_base_: ../soda_dinov3/convnext-t-dinov3_rtmdet-p2-6e-soda.yaml
+
+max_epochs: 12
+train_cfg:
+  max_epochs: 12
+
+param_scheduler:
+  - type: LinearLR
+    start_factor: 1.0e-3
+    by_epoch: false
+    begin: 0
+    end: 500
+  - type: CosineAnnealingLR
+    eta_min: 2.0e-5
+    begin: 1
+    end: 12
+    T_max: 11
+    by_epoch: true
+    convert_to_iter_based: true
