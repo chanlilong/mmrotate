@@ -1,0 +1,26 @@
+# C-RADIOv4-H fast CoMer, step 1 (new weights: the injection modules differ from
+# CoMer's, so its checkpoints do not load). The ViT-S recipe that kept the
+# SODA-A accuracy (vits-dinov3-comer-fast-tov-exactvit_rtmdet-p2-6e-soda.yaml):
+# exact ViT backward, bf16 adapter tokens, one LayerNorm per attention input and
+# the CNN -> ViT injection queried by the ViT tokens. The gradient checkpoints
+# of the low-memory config are kept so that 4 images fit a 46 GB card.
+# Speed and memory: mmrotate/models/backbones/comer_fast/COMER_FAST.md.
+_base_: ../cradio/cradiov4-h-comer_rtmdet-p2-nwd-dsl-rka-lowmem-3x-dota_ms.yaml
+
+model:
+  backbone:
+    type: CRADIOv4CoMerFast
+    vit_backward: exact
+    vit_with_cp: true
+    with_cp: true
+    amp_tokens: true
+    dedup_norm: true
+    tov_query: vit
+
+# One optimiser group per (lr, weight decay) instead of one per parameter.
+custom_imports:
+  imports: [mmrotate.engine.optimizers]
+  allow_failed_imports: false
+
+optim_wrapper:
+  constructor: MergedGroupsOptimWrapperConstructor

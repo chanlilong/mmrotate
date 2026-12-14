@@ -95,14 +95,35 @@ Repeat runs of the same case differ by up to about 3% in s/step.
 
 "Before" is the code at commit `eb8488c`; "after" is commit `1b80c5f`.
 
-Where the step goes (low-memory config, batch 4, 200 GTs/img, seconds):
+Where the step goes (low-memory config, batch 4, 200 GTs/img). The earlier version of this table had one
+"backward + optimiser + EMA" cell holding 72% of the step. `tools/comer_fast/profile_step.py` splits it: GPU
+time of one step per module, in the module's forward, in the gradient-checkpoint recompute that runs during
+backward, and in its backward (ms; 3.51 s/step measured, 3.45 s of GPU time attributed):
 
-| backbone forward | neck forward | head forward | assign + loss | backward + optimiser + EMA |
-|---:|---:|---:|---:|---:|
-| 0.65 | 0.22 | 0.02 | 0.12 | 2.52 |
+| module | forward | recompute | backward | total | share |
+|---|---:|---:|---:|---:|---:|
+| ViT blocks (frozen) | 275 | 214 | 484 | 972 | 28% |
+| neck (`CheckpointedCSPNeXtPAFPN`) | 214 | 179 | 442 | 835 | 24% |
+| extra CTIs (4) | 115 | 104 | 272 | 491 | 14% |
+| `CTI_toC` (4) | 93 | 77 | 224 | 394 | 11% |
+| `CTI_toV` (4) | 78 | 58 | 190 | 326 | 9% |
+| MRFP (4) | 20 | 16 | 63 | 99 | 3% |
+| SPM, P2 upsampling, output norms | 61 | 0 | 86 | 147 | 4% |
+| head | 17 | 0 | 26 | 43 | 1% |
+| assignment + loss | 100 | 0 | 2 | 102 | 3% |
+| AdamW, EMA, other | 39 | 0 | 1 | 39 | 1% |
+| **all** | 1012 | 647 | 1789 | 3448 | 100% |
 
-Backward is about 72% of the step because the ViT, the adapter and the two largest neck layers are all
-recomputed there by their checkpoints.
+Three things follow from it:
+
+- **The frozen ViT is paid 3.5 times.** A frozen ViT under ViTDet runs once, forward only (290 ms here, and the
+  whole frozen-ViTDet step is 0.65 s). Under CoMer the CNN→ViT injection (`CTI_toV`) is trainable, so the
+  gradient has to cross every ViT block: forward, checkpoint recompute and backward.
+- **The neck costs almost as much as the ViT**, because CoMer hands it 1280 channels at strides 4 and 8.
+- **The interaction modules are a third of the step**: 12 deformable attentions with their LayerNorms and
+  ConvFFNs on 21,504 tokens × 1280 channels, all checkpointed.
+
+`comer_fast/COMER_FAST.md` covers the work that followed from this table.
 
 ## 4. Where the GPU time goes
 
@@ -116,6 +137,9 @@ Operator profile of one batch-4 step (3.38 s of CUDA time):
 | LayerNorm forward and backward | about 11–15% |
 | Fused Triton MSDA backward | about 3% |
 | AdamW step | 2.5% |
+
+This operator view is flat, which is why no single kernel (the Triton MSDA backward is about 3%) can speed
+the step up much; the per-module table in section 3 is the one to act on.
 
 The adapter's LayerNorms run in fp32 under autocast on 21,504 tokens × 1280 channels, and every one is
 followed by a cast back to bf16. That LayerNorm-plus-cast cost is about a quarter of the step and is the

@@ -1,0 +1,8 @@
+# Fast CoMer, step 3 with the exact ViT backward: bf16 adapter tokens, one
+# LayerNorm per attention input and ViT-token injection, with the ViT blocks
+# backpropagated (no gradient checkpointing) instead of straight-through.
+_base_: ./vits-dinov3-comer-fast-tov_rtmdet-p2-6e-soda.yaml
+
+model:
+  backbone:
+    vit_backward: exact

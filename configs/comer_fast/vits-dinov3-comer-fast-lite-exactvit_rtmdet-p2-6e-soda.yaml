@@ -1,0 +1,10 @@
+# Fast CoMer, between steps 3 and 4, with the exact ViT backward:
+# vits-dinov3-comer-fast-tov-exactvit_rtmdet-p2-6e-soda.yaml plus one extra CTI
+# instead of four and deform_ratio 0.5. The outputs and the neck keep their full
+# width (the narrower neck is what step 4 adds).
+_base_: ./vits-dinov3-comer-fast-tov-exactvit_rtmdet-p2-6e-soda.yaml
+
+model:
+  backbone:
+    extra_num: 1
+    deform_ratio: 0.5

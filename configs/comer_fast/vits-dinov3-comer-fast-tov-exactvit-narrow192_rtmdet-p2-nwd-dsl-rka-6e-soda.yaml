@@ -1,0 +1,13 @@
+# Narrow adapter, 2x: the CNN branch, the CNN-side interactions and the neck
+# inputs run at 192 channels instead of the ViT's 384 (adapter_dim, see
+# COMER_FAST.md). The ViT-S stand-in for C-RADIOv4-H at 1280 -> 640.
+# 6 deformable heads: 192 * deform_ratio 0.5 / 6 = 16 value channels per head,
+# as in the C-RADIOv4 narrow configs.
+_base_: ./vits-dinov3-comer-fast-tov-exactvit_rtmdet-p2-nwd-dsl-rka-6e-soda.yaml
+
+model:
+  backbone:
+    adapter_dim: 192
+    deform_num_heads: 6
+  neck:
+    in_channels: [192, 192, 192, 192]

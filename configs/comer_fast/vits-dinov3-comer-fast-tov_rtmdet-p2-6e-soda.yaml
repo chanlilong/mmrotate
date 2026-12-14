@@ -1,0 +1,7 @@
+# Fast CoMer, step 3: step 2 plus the CNN -> ViT injection queried by the ViT
+# tokens (InjectorToV) instead of by all CNN tokens.
+_base_: ./vits-dinov3-comer-fast-amp_rtmdet-p2-6e-soda.yaml
+
+model:
+  backbone:
+    tov_query: vit

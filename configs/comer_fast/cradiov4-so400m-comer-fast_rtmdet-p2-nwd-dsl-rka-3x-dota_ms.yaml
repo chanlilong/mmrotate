@@ -1,0 +1,15 @@
+# C-RADIOv4-SO400M version of cradiov4-h-comer-fast_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml
+# (the tov-exactvit recipe on the low-memory P2 NWD-DSL-RKA detector): same
+# detector, data and schedule, with the SO400M trunk of
+# ../cradio/cradiov4-so400m-comer_rtmdet-3x-dota_ms.yaml (embed_dim 1152,
+# 27 blocks split 7/7/7/6). Full-width reference for the -narrow configs.
+_base_: ./cradiov4-h-comer-fast_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml
+
+model:
+  backbone:
+    arch: vit_so400m
+    checkpoint: /mnt/zfs/models/nvidia/C-RADIOv4-SO400M
+    interaction_indexes: [[0, 6], [7, 13], [14, 20], [21, 26]]
+    deform_num_heads: 16  # 1152 * deform_ratio 0.5 / 16 = 36 channels per head
+  neck:
+    in_channels: [1152, 1152, 1152, 1152]

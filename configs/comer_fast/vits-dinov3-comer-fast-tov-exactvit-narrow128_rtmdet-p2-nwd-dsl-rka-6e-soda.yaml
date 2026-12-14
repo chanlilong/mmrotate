@@ -1,0 +1,12 @@
+# Narrow adapter, 3x: adapter_dim 128 instead of the ViT's 384. The ViT-S
+# stand-in for C-RADIOv4-H at 1280 -> ~430.
+# 4 deformable heads: 128 * deform_ratio 0.5 / 4 = 16 value channels per head,
+# as in the C-RADIOv4 narrow configs.
+_base_: ./vits-dinov3-comer-fast-tov-exactvit_rtmdet-p2-nwd-dsl-rka-6e-soda.yaml
+
+model:
+  backbone:
+    adapter_dim: 128
+    deform_num_heads: 4
+  neck:
+    in_channels: [128, 128, 128, 128]

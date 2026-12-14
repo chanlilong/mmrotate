@@ -1,0 +1,11 @@
+# Fast CoMer, step 4 (fastest): step 3 plus one extra CTI instead of four,
+# deform_ratio 0.5 and narrower stride 4 / 8 outputs into the neck.
+_base_: ./vits-dinov3-comer-fast-tov_rtmdet-p2-6e-soda.yaml
+
+model:
+  backbone:
+    extra_num: 1
+    deform_ratio: 0.5
+    out_channels: [128, 256, 384, 384]
+  neck:
+    in_channels: [128, 256, 384, 384]

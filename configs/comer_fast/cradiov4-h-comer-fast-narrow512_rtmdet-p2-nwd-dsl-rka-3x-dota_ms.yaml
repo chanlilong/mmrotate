@@ -1,0 +1,25 @@
+# C-RADIOv4-H fast CoMer with a narrow adapter (recommended): the CNN branch, the
+# CNN-side interactions and the neck inputs run at 512 channels instead of the
+# ViT's 1280 (adapter_dim). The frozen ViT keeps its width; its tokens are
+# projected to 512 channels where they meet the CNN branch, and the CNN -> ViT
+# injection reads 512-channel values. New weights (the adapter differs).
+# One RTX 3090, batch 2 x 1024², synthetic: 2.54 -> 1.56 s/step against the
+# full-width fast config (1.6x), 1.9x faster than the CoMer low-memory config.
+# Why 512, speed sweep and the PCA of the ViT tokens: comer_fast/COMER_FAST.md.
+# 16 deformable heads: 512 * deform_ratio 0.5 / 16 = 16 value channels per head.
+# The neck no longer needs the checkpointed CSPNeXtPAFPN of the 1280-channel maps.
+_base_: ./cradiov4-h-comer-fast_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml
+
+model:
+  backbone:
+    adapter_dim: 512
+    deform_num_heads: 16
+  neck:
+    _delete_: true
+    type: mmdet.CSPNeXtPAFPN
+    in_channels: [512, 512, 512, 512]
+    out_channels: 256
+    num_csp_blocks: 3
+    expand_ratio: 0.5
+    norm_cfg: {type: SyncBN}
+    act_cfg: {type: SiLU}

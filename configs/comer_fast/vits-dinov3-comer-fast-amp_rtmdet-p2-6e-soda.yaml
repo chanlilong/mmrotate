@@ -1,0 +1,8 @@
+# Fast CoMer, step 2: step 1 plus adapter LayerNorms and token streams kept in
+# bf16 (amp_tokens) and one LayerNorm per attention input (dedup_norm).
+_base_: ./vits-dinov3-comer-fast-ste_rtmdet-p2-6e-soda.yaml
+
+model:
+  backbone:
+    amp_tokens: true
+    dedup_norm: true

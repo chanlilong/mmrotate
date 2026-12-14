@@ -1,0 +1,32 @@
+# The tov-exactvit recipe (vits-dinov3-comer-fast-tov-exactvit_rtmdet-p2-6e-soda.yaml)
+# on the NWD-DSL-RKA CoMer (../soda_dinov3/vits-dinov3-comer_rtmdet-p2-nwd-dsl-rka-6e-soda.yaml),
+# the assigner of the C-RADIOv4 DOTA configs. Full-width reference for the
+# narrow-adapter runs (-narrow192 / -narrow128): it separates the cost of the
+# speed switches from the cost of the narrower adapter.
+# deform_ratio 0.5 as in the reference run
+# (work_dirs/vits-dinov3-comer_rtmdet-p2-nwd-dsl-rka-6e-soda, trained with
+# --cfg-options model.backbone.deform_ratio=0.5) and the C-RADIOv4 configs.
+# The assigner is already chunked (RankingDynamicSoftLabelAssigner), so only
+# the head targets and the optimiser groups change type.
+_base_: ../soda_dinov3/vits-dinov3-comer_rtmdet-p2-nwd-dsl-rka-6e-soda.yaml
+
+model:
+  backbone:
+    type: TimmViTCoMerFast
+    vit_backward: exact
+    amp_tokens: true
+    dedup_norm: true
+    tov_query: vit
+    deform_ratio: 0.5
+    with_cp: false
+    vit_with_cp: false
+  bbox_head:
+    type: FastTargetsRotatedRTMDetSepBNHead
+
+# One optimiser group per (lr, weight decay) instead of one per parameter.
+custom_imports:
+  imports: [mmrotate.engine.optimizers]
+  allow_failed_imports: false
+
+optim_wrapper:
+  constructor: MergedGroupsOptimWrapperConstructor
