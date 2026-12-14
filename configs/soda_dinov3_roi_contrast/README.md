@@ -17,7 +17,11 @@ detector unchanged). The dense `embed` map built on top of them is worse than th
 themselves and should not be served as it is.
 
 Those runs fine-tuned the pre-trained parts. SupCon itself judges an encoder by freezing it
-and training a linear classifier on top; *Frozen encoder (round 2)* runs that protocol.
+and training a linear classifier on top; *Frozen encoder (round 2)* runs that protocol. With
+the neck and class towers frozen, the pre-trained encoder gives 9.9 mAP, against 36.1 for the
+baseline's encoder frozen the same way. A linear probe on ground-truth boxes classifies
+about as well as the baseline's. What fails is what detection needs beyond that: rejecting
+background and placing boxes.
 
 The code is the self-contained package `mmrotate/roi_contrast/`, loaded through
 `custom_imports`; no upstream file is touched. It wraps an existing detector config and is
@@ -183,7 +187,98 @@ Things to keep in mind when reading the results:
 tools/roi_contrast/run_experiments.sh round2   # FZ, BZ, LP-FT, LR, JZ, then eval, probe, collect
 ```
 
-*Results: pending (the runs are in progress).*
+### Round 2 results
+
+**Under the paper's protocol the SupCon encoder is much worse for detection.** Freezing
+itself costs nothing: BZ, the baseline's encoder with a new classifier and box branch, ends
+where B did. P's encoder frozen the same way (FZ) reaches 9.9 mAP. Every variant that keeps
+more of P than F does ends below F and B.
+
+Detection, SODA-A test split (AP x 100), with round 1 for reference:
+
+| Run | Encoder | mAP | AP50 | AP75 | AP_eS | AP_rS | AP_gS | AP_N |
+|---|---|---|---|---|---|---|---|---|
+| B | trained with detection | 36.0 | 74.3 | 30.0 | 11.9 | 28.3 | 44.3 | 37.7 |
+| C | trained with detection, 12 epochs | 38.3 | 76.7 | 34.1 | 13.8 | 30.3 | 46.5 | 40.2 |
+| F | P, all trained at 1x | 36.1 | 74.3 | 29.8 | 11.9 | 28.0 | 44.4 | 38.0 |
+| **BZ** | B's, frozen | 36.1 | 74.4 | 30.1 | 12.2 | 28.3 | 44.5 | 37.7 |
+| **FZ** | P's, frozen | 9.9 | 30.0 | 3.5 | 1.6 | 7.8 | 13.0 | 10.4 |
+| **JZ** | P's, frozen, plus the contrastive loss | 10.1 | 30.4 | 3.5 | 1.6 | 7.9 | 13.5 | 10.2 |
+| **LP-FT** | P's, frozen 3 epochs, then trained | 30.6 | 69.6 | 21.6 | 8.8 | 23.6 | 37.9 | 32.2 |
+| **LR** | P's, trained at 0.1x | 30.7 | 68.9 | 21.6 | 7.9 | 23.5 | 38.6 | 32.4 |
+
+Validation mAP (`val_mini`) by epoch:
+
+| Run | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|
+| F | 24.7 | 29.7 | 35.1 | 36.7 | 37.7 | 38.0 |
+| BZ | 33.5 | 36.6 | 37.2 | 37.4 | 38.2 | 38.4 |
+| FZ | 4.6 | 6.4 | 8.7 | 9.5 | 9.9 | 10.1 |
+| LP-FT | 4.6 | 6.4 | 8.7 | 27.9 | 31.4 | 32.3 |
+| LR | 17.5 | 25.0 | 29.6 | 30.6 | 32.3 | 32.9 |
+
+The order F > LP-FT ≈ LR >> FZ follows how far each run lets the neck and towers move away
+from P. P starts detection behind a freshly initialised neck and head: after epoch 1, F has
+24.7 against B's 27.4. F only recovers by overwriting P. In LP-FT the first three frozen epochs are FZ's, to the
+decimal, and the unfrozen half does not catch up with F.
+
+**The box linear probe shows that classification of objects is not what fails.** Logistic
+regression on frozen box vectors (`head_cls` level 0, stride 8, GeM; 24,955 train boxes,
+3,155 test boxes; `bal` is class-balanced top-1; the three "rare" classes are helicopter,
+large-vehicle and windmill):
+
+| Checkpoint | Reading | top-1 | bal top-1 | bal, rare classes |
+|---|---|---|---|---|
+| B | frozen DINOv3 backbone (all levels) | 0.920 | 0.848 | 0.683 |
+| B | `head_cls` | 0.945 | 0.883 | 0.726 |
+| P | `head_cls` | 0.956 | 0.840 | 0.571 |
+| P | `embed` | 0.959 | 0.894 | 0.725 |
+| H | `head_cls` | 0.951 | 0.886 | 0.717 |
+| H | `embed` | 0.957 | 0.916 | 0.798 |
+| F | `head_cls` | 0.951 | 0.918 | 0.812 |
+| J | `head_cls` | 0.961 | 0.900 | 0.740 |
+| J | `embed` | 0.959 | 0.919 | 0.795 |
+| LP-FT | `head_cls` | 0.952 | 0.881 | 0.702 |
+| LR | `head_cls` | 0.945 | 0.822 | 0.534 |
+
+FZ and JZ have P's towers and BZ has B's, so their probes equal those rows.
+
+- On ground-truth boxes, P's towers classify about as well as B's (top-1 0.956 against
+  0.945). Its `embed` map does better than B on the class-balanced score (0.894 against
+  0.883). That is the SupCon claim, and at box level it roughly holds. The same towers give
+  9.9 mAP as a detector.
+- So what P lacks is what a detector needs beyond classifying a given box:
+  - **rejecting background:** pre-training never showed it any;
+  - **placing boxes:** AP75 is 3.5 against 30.0. The box branch reads a neck that the
+    contrastive loss shaped to *ignore* small box shifts, since jittered copies of a box
+    (15 % shift, 20 % scale, 15 deg) are its positives, and the quality-focal classifier
+    also needs features that tell a good box from a poor one.
+- **The `embed` map carries the class information that its cosine geometry hides.** Its
+  probe beats the towers under it in every checkpoint (0.894 against 0.840 for P, 0.919
+  against 0.900 for J), yet its MAP@R is 0.22 to 0.33. The probe standardises the features,
+  removing a common offset, so this supports the "shared component" explanation under
+  *Why the `embed` map is worse*. The next thing to try, before re-training, is to centre the
+  cells or whiten them (the centring / PCA that
+  `tools/similarity/suggest_api_hyperparameters.py` fits).
+- JZ re-trained the embedding head for 6 epochs on frozen towers. Its `embed` MAP@R is 0.274
+  (P 0.246, J 0.218), so the poor map is not caused by the towers moving under the head in J.
+- The rare-class column is the noisiest one (about 420 boxes, three classes).
+
+**Check that the freeze was exact.** The frozen neck and tower tensors of FZ and BZ equal
+the loaded ones bit for bit; checked on the raw weights, which the checkpoint keeps in
+`ema_state_dict`. The EMA copy, which tests and evals load, differs by rounding, at most
+3e-5 relative after 15,540 updates. Hence FZ/JZ give `head_cls` MAP@R 0.782/0.783 against
+P's 0.783, and BZ gives 0.7352 against B's 0.7352.
+
+**What this means for the recipe.** As a detector pre-training, box-level SupCon + SSL on the
+neck and class towers does not help on SODA-A, frozen or fine-tuned. The paper's protocol
+makes it look worse, not better, because detection needs dense, position-sensitive
+features and the loss trains invariance on object boxes only. Two changes would address
+that if detection is the goal:
+- background RoIs in the loss (as negatives, or as their own class);
+- no box jitter in the positives, or the box jitter kept only for the SSL term.
+
+For box vectors (qgis_annotations) the round 1 advice stands: J's `head_cls` level 0.
 
 ## Results
 
@@ -475,6 +570,10 @@ code that feeds a ConvNeXt pyramid to an mmcv RoI op should call `.contiguous()`
 pytest tests/test_roi_contrast tests/test_models/test_layers/test_rroi_align_triton.py
 pytest tests/test_api/test_embed_source.py      # needs the API image (fastapi)
 ```
+
+`tests/test_roi_contrast/test_roi_contrast_freeze.py` covers round 2: the frozen weights
+and batch-norm statistics do not move while the classifier and box branch do, unfreezing at
+an epoch, a resumed run past the switch, the checkpoint stripper and the linear probe.
 
 ## Not built
 
