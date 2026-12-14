@@ -148,12 +148,11 @@ def default_spec(model: nn.Module) -> FeatureSpec:
     measured with ``tools/similarity/suggest_api_hyperparameters.py`` (score 0.92-0.95
     against 0.57-0.71 for the neck mean; see api/README.md). Models without a recognised
     classification predictor fall back to the mean of the neck levels.
+
+    A model with a dense embedding head (the ``embed`` source) gets the same default: on
+    SODA-A its trained map ranked boxes worse than its own ``head_cls`` level 0 (MAP@R 0.26
+    against 0.80; configs/soda_dinov3_roi_contrast/README.md). ``embed`` is served on request.
     """
-    embed = embed_info(model)
-    if embed is not None:
-        return FeatureSpec(
-            source='embed', fusion='single', levels=(0,), out_stride=embed['default_out_stride']
-        )
     try:
         FeatureExtractor(model)._head_targets(('head_cls', None))
     except ValueError:

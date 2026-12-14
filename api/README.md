@@ -255,7 +255,9 @@ again, then int8. A detector has more to offer:
 **`embed`: a model trained to be pooled over boxes.** A detector trained with
 `mmrotate.roi_contrast` (`configs/soda_dinov3_roi_contrast/README.md`) carries a dense embedding
 head: the class towers of every pyramid level, fused and projected to one non-negative map.
-Such a model offers the source `embed` (one level), and serves it by default. Its entry in
+Such a model offers the source `embed` (one level); it is served on request (`--sim-source embed`
+or `features.source`), not by default, because on SODA-A the trained map ranked boxes worse than
+the same checkpoint's `head_cls` level 0 (MAP@R 0.26 against 0.80). Its entry in
 `/health` `offers.sources` also says what a client that pools boxes off the grid should know:
 `trained_out_strides` (the grid strides the boxes were pooled at in training),
 `default_out_stride`, and `box_pooling` (`type`, GeM `p`, `roi_size`, `sampling_ratio`).

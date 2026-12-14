@@ -50,18 +50,20 @@ def test_plain_models_do_not_offer_it(tiny_lm: LoadedModel) -> None:
         svc.variant({'source': 'embed'})
 
 
-def test_it_is_the_default_of_a_model_that_has_one(embed_lm: LoadedModel) -> None:
+def test_a_model_that_has_one_offers_it(embed_lm: LoadedModel) -> None:
     model = embed_lm.model
     assert type(model).__name__ == 'RoIContrastDetector'
     info = embed_info(model)
     assert info['trained_out_strides'] == [8, 16] and info['default_out_stride'] == 8
+    # Offered, not the default: the measured map ranked boxes worse than head_cls level 0.
     spec = default_spec(model)
-    assert (spec.source, spec.fusion, spec.levels, spec.out_stride) == ('embed', 'single', (0,), 8)
+    assert (spec.source, spec.fusion, spec.levels) == ('head_cls', 'single', (0,))
     assert natural_reading('embed') == {'levels': (0,), 'fusion': 'single'}
     svc = SimilarityService(embed_lm)
     health = svc.health().model_dump()
     check_similarity_health(health)
-    assert health['feature_dim'] == 48 and health['out_stride'] == 8
+    asked = svc.describe({'source': 'embed', 'out_stride': 8})
+    assert asked.feature_dim == 48 and asked.out_stride == 8
     entry = {s['name']: s for s in health['offers']['sources']}['embed']
     assert entry['levels'] == [{'index': 0, 'stride': 8, 'channels': 48}]
     # What a client that pools boxes off the grid needs to pool as training did.
@@ -96,7 +98,7 @@ def test_grid_is_what_training_pools_from(embed_lm: LoadedModel) -> None:
         served = torch.from_numpy(grid).permute(2, 0, 1)[None]
         got = pool(served, rois, stride)
         assert torch.allclose(got, want, atol=1e-4)
-    answer = svc.embed(tile)
+    answer = svc.embed(tile, svc.variant({'source': 'embed', 'out_stride': 8}))
     assert (answer.stride, answer.dim, answer.dtype) == (8, 48, 'int8')
 
 
@@ -105,8 +107,8 @@ def test_feature_space_follows_the_stride(embed_lm: LoadedModel) -> None:
     fine = svc.describe({'source': 'embed', 'out_stride': 8})
     coarse = svc.describe({'source': 'embed', 'out_stride': 16})
     assert fine.feature_space != coarse.feature_space
-    assert fine.feature_space == svc.health().feature_space
-    other = SimilarityService(
-        embed_lm, FeatureSpec(source='head_cls', fusion='single', levels=(0,))
+    assert fine.feature_space != svc.health().feature_space  # the default is head_cls
+    flagged = SimilarityService(
+        embed_lm, FeatureSpec(source='embed', fusion='single', levels=(0,), out_stride=8)
     )
-    assert other.feature_space != fine.feature_space  # a flag still picks another source
+    assert flagged.health().feature_space == fine.feature_space  # a flag makes it the default
