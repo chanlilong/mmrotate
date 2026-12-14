@@ -1,0 +1,10 @@
+# LR: F with the pre-trained parts (neck and class towers) at a tenth of the learning
+# rate; the classifier and the box branch at the full rate. Between F (all at 1x) and FZ
+# (the pre-trained parts at 0).
+_base_: ./convnext-t-dinov3_rtmdet-p2-6e-soda_finetune.yaml
+
+optim_wrapper:
+  paramwise_cfg:
+    custom_keys:
+      neck: {lr_mult: 0.1}
+      bbox_head.cls_convs: {lr_mult: 0.1}

@@ -9,9 +9,18 @@
 #   tools/roi_contrast/run_experiments.sh joint     # J: P -> detection + contrastive, test
 #   tools/roi_contrast/run_experiments.sh control   # C: the baseline for 12 epochs, test
 #   tools/roi_contrast/run_experiments.sh holdout   # H: P with three classes held out
-#   tools/roi_contrast/run_experiments.sh eval      # box retrieval of B, P, J, F, H
+#   tools/roi_contrast/run_experiments.sh eval      # box retrieval of every checkpoint
 #   tools/roi_contrast/run_experiments.sh collect   # results.md from the above
-#   tools/roi_contrast/run_experiments.sh all       # everything, in that order
+#   tools/roi_contrast/run_experiments.sh all       # round 1, in that order
+#
+# Round 2, the frozen-encoder protocol of SupCon (README, "Frozen encoder"):
+#   tools/roi_contrast/run_experiments.sh frozen           # FZ: P, neck + class towers frozen
+#   tools/roi_contrast/run_experiments.sh baseline-frozen  # BZ: the same on B's encoder
+#   tools/roi_contrast/run_experiments.sh lpft             # LP-FT: frozen 3 epochs, then all
+#   tools/roi_contrast/run_experiments.sh lowlr            # LR: P, neck + towers at 0.1x lr
+#   tools/roi_contrast/run_experiments.sh joint-frozen     # JZ: J with FZ's freeze
+#   tools/roi_contrast/run_experiments.sh probe            # box linear probe of every checkpoint
+#   tools/roi_contrast/run_experiments.sh round2           # the above, then eval and collect
 #
 # Env: IMAGE (docker image; the box-retrieval step needs nothing more than the dev image),
 # WORK (work dir root), GPU (device id), BASELINE (the baseline run's directory),
@@ -33,6 +42,13 @@ HOLDOUT=$CFG/${STEM}_pretrain-holdout.yaml
 FINETUNE=$CFG/${STEM}_finetune.yaml
 JOINT=$CFG/${STEM}_joint.yaml
 CONTROL=$CFG/convnext-t-dinov3_rtmdet-p2-12e-soda.yaml
+FROZEN=$CFG/${STEM}_finetune-frozen.yaml
+JOINT_FROZEN=$CFG/${STEM}_joint-frozen.yaml
+BASE_FROZEN=$CFG/${STEM}_baseline-frozen.yaml
+LPFT=$CFG/${STEM}_lpft.yaml
+LOWLR=$CFG/${STEM}_finetune-lowlr.yaml
+# B's checkpoint reduced to backbone, neck and class towers (BZ starts from it).
+BASE_ENCODER=$WORK/baseline_encoder.pth
 # Classes H holds out of SupCon: helicopter, large-vehicle, windmill.
 NOVEL="1 3 8"
 
@@ -93,6 +109,20 @@ retrieval() {
         --out "$WORK/eval/$tag" "$@"
 }
 
+# probe <config> <checkpoint> <tag> <readings ...>: box linear probe into $WORK/eval/<tag>.
+probe() {
+    local cfg=$1 ckpt=$2 tag=$3
+    shift 3
+    if [[ -f $WORK/eval/$tag/linear_probe.json ]]; then
+        echo "[skip] probe $tag"
+        return
+    fi
+    echo "[probe] $tag ($(date))"
+    # shellcheck disable=SC2086
+    in_docker python -m tools.roi_contrast.linear_probe "$cfg" "$ckpt" --out "$WORK/eval/$tag" \
+        --novel $NOVEL --strides 8 --poolings gem --readings "$@"
+}
+
 step() {
     case $1 in
         pretrain)
@@ -122,13 +152,59 @@ step() {
                     --novel $NOVEL
                 retrieval "$JOINT" "$WORK/${STEM}_joint/epoch_6.pth" joint --novel $NOVEL
                 retrieval "$FINETUNE" "$WORK/${STEM}_finetune/epoch_6.pth" finetune --novel $NOVEL
+                local name cfg
+                for name in finetune-frozen joint-frozen baseline-frozen lpft finetune-lowlr; do
+                    cfg=$CFG/${STEM}_$name.yaml
+                    [[ -f $WORK/${STEM}_$name/epoch_6.pth ]] || continue
+                    retrieval "$cfg" "$WORK/${STEM}_$name/epoch_6.pth" "$name" --novel $NOVEL
+                done
             }
+            ;;
+        frozen)
+            train "$FROZEN" 6 load_from="$WORK/${STEM}_pretrain/epoch_6.pth"
+            test_run "$FROZEN" 6
+            ;;
+        joint-frozen)
+            train "$JOINT_FROZEN" 6 load_from="$WORK/${STEM}_pretrain/epoch_6.pth"
+            test_run "$JOINT_FROZEN" 6
+            ;;
+        baseline-frozen)
+            if [[ ! -f $BASE_ENCODER ]]; then
+                in_docker python tools/roi_contrast/strip_checkpoint.py \
+                    "$BASELINE/epoch_6.pth" "$BASE_ENCODER" \
+                    --keep backbone. neck. bbox_head.cls_convs.
+            fi
+            train "$BASE_FROZEN" 6 load_from="$BASE_ENCODER"
+            test_run "$BASE_FROZEN" 6
+            ;;
+        lpft)
+            train "$LPFT" 6 load_from="$WORK/${STEM}_pretrain/epoch_6.pth"
+            test_run "$LPFT" 6
+            ;;
+        lowlr)
+            train "$LOWLR" 6 load_from="$WORK/${STEM}_pretrain/epoch_6.pth"
+            test_run "$LOWLR" 6
+            ;;
+        probe)
+            probe "$BASELINE/$STEM.yaml" "$BASELINE/epoch_6.pth" baseline head_cls backbone
+            probe "$PRETRAIN" "$WORK/${STEM}_pretrain/epoch_6.pth" pretrain head_cls embed
+            probe "$HOLDOUT" "$WORK/${STEM}_pretrain-holdout/epoch_6.pth" holdout head_cls embed
+            probe "$JOINT" "$WORK/${STEM}_joint/epoch_6.pth" joint head_cls embed
+            probe "$FINETUNE" "$WORK/${STEM}_finetune/epoch_6.pth" finetune head_cls
+            local name readings
+            for name in finetune-frozen joint-frozen baseline-frozen lpft finetune-lowlr; do
+                [[ -f $WORK/${STEM}_$name/epoch_6.pth ]] || continue
+                readings=head_cls
+                [[ $name == joint-frozen ]] && readings="head_cls embed"
+                # shellcheck disable=SC2086
+                probe "$CFG/${STEM}_$name.yaml" "$WORK/${STEM}_$name/epoch_6.pth" "$name" $readings
+            done
             ;;
         collect)
             in_docker python tools/roi_contrast/collect_results.py "$WORK" --baseline "$BASELINE"
             ;;
         *)
-            sed -n '3,19p' "$0"
+            sed -n '3,28p' "$0"
             exit 1
             ;;
     esac
@@ -136,6 +212,10 @@ step() {
 
 if [[ ${1:-} == all ]]; then
     for s in pretrain finetune joint holdout control eval collect; do
+        step "$s"
+    done
+elif [[ ${1:-} == round2 ]]; then
+    for s in frozen baseline-frozen lpft lowlr joint-frozen eval probe collect; do
         step "$s"
     done
 else

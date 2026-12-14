@@ -16,6 +16,9 @@ towers as box features (MAP@R 0.735 to 0.826 at `head_cls` level 0 in the joint 
 detector unchanged). The dense `embed` map built on top of them is worse than the towers
 themselves and should not be served as it is.
 
+Those runs fine-tuned the pre-trained parts. SupCon itself judges an encoder by freezing it
+and training a linear classifier on top; *Frozen encoder (round 2)* runs that protocol.
+
 The code is the self-contained package `mmrotate/roi_contrast/`, loaded through
 `custom_imports`; no upstream file is touched. It wraps an existing detector config and is
 not tied to a dataset or a backbone.
@@ -137,6 +140,50 @@ tools/roi_contrast/run_experiments.sh pretrain  # or one of: finetune joint cont
 ```
 
 All runs: seed 0, batch 8, bf16, frozen DINOv3 ConvNeXt-T, one RTX 3090.
+
+## Frozen encoder (round 2: the SupCon paper's protocol)
+
+SupCon (Khosla et al., 2020) trains the encoder with the contrastive loss, freezes it, and
+trains only a linear classifier on top. Round 1 (F, J) fine-tuned everything, so it did not
+test that claim. Round 2 does, on the detector:
+
+- **Encoder:** the frozen backbone, the neck and the class towers (`bbox_head.cls_convs`),
+  batch norm in eval mode.
+- **Linear classifier:** `bbox_head.rtm_cls`, a 1x1 conv per level; P never trained it.
+- **Box branch** (`reg_convs`, `rtm_reg`, `rtm_ang`): trains too, since a detector also has
+  to place boxes.
+
+The freeze is `FreezeModulesHook` (`mmrotate/roi_contrast/freeze.py`), which works on any
+model by module name and is applied after `load_from`.
+
+| Run | Config | Start | What trains |
+|---|---|---|---|
+| FZ | `..._finetune-frozen.yaml` | P | classifier and box branch only |
+| BZ | `..._baseline-frozen.yaml` | B, stripped to backbone, neck and class towers | as FZ: the same protocol on the encoder the detection loss trained |
+| LP-FT | `..._lpft.yaml` | P | as FZ for 3 epochs, then everything (Kumar et al., 2022) |
+| LR | `..._finetune-lowlr.yaml` | P | everything, the neck and class towers at 0.1x the learning rate |
+| JZ | `..._joint-frozen.yaml` | P | J with FZ's freeze: classifier, box branch and the embedding head |
+
+The box linear probe (`tools/roi_contrast/linear_probe.py`) is the same protocol at box level.
+It fits a logistic regression on the box vectors of 2,000 train images and tests it on the
+retrieval eval's 3,155 test boxes. This measures classification without background to reject
+or boxes to place.
+
+Things to keep in mind when reading the results:
+
+- In FZ, the box branch reads a neck that only the contrastive loss trained; BZ's neck was
+  trained for regression too. AP75 and the probe tell the two apart.
+- The encoder never saw background during pre-training, and a dense classifier has to reject
+  background.
+- With the towers frozen, JZ's contrastive loss trains only the embedding head, which does not
+  feed detection. JZ's detection should therefore match FZ up to noise. What JZ shows is
+  whether the `embed` map still ranks boxes worse than the fixed towers under it.
+
+```bash
+tools/roi_contrast/run_experiments.sh round2   # FZ, BZ, LP-FT, LR, JZ, then eval, probe, collect
+```
+
+*Results: pending (the runs are in progress).*
 
 ## Results
 

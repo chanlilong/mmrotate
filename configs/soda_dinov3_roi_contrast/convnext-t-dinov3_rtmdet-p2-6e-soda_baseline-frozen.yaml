@@ -1,0 +1,8 @@
+# BZ: FZ's protocol on the baseline's encoder. The baseline checkpoint (B) is stripped to
+# backbone, neck and class towers (tools/roi_contrast/strip_checkpoint.py, done by
+# run_experiments.sh baseline-frozen), so the classifier and the box branch start from
+# their init as in FZ. FZ against BZ compares the SupCon encoder with the one the
+# detection loss trained, under one protocol.
+_base_: ./convnext-t-dinov3_rtmdet-p2-6e-soda_finetune-frozen.yaml
+
+load_from: work_dirs/soda_dinov3_roi_contrast/baseline_encoder.pth
