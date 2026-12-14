@@ -138,6 +138,81 @@ The runs are in progress (`tools/roi_contrast/run_experiments.sh all`); the tabl
 when they finish. `run_experiments.sh collect` writes them to
 `work_dirs/soda_dinov3_roi_contrast/results.md`.
 
+### Interim finding: MAP@R falls while top-1 rises (causes below are speculation)
+
+Validation on `val_mini` (18,701 boxes, `embed` at stride 4), pre-training run P and joint run J:
+
+| Checkpoint | top-1 | top-3 | kNN-1 | MAP@R |
+|---|---|---|---|---|
+| P epoch 1 | 0.890 | 0.987 | 0.915 | 0.363 |
+| P epoch 2 | 0.905 | 0.992 | 0.939 | 0.355 |
+| P epoch 3 | 0.914 | 0.995 | 0.922 | 0.316 |
+| P epoch 4 | 0.923 | 0.995 | 0.916 | 0.289 |
+| P epoch 5 | 0.926 | 0.996 | 0.918 | 0.274 |
+| P epoch 6 | 0.918 | 0.995 | 0.908 | 0.233 |
+| J epoch 6 (starts from P epoch 6) | 0.936 | 0.996 | 0.901 | 0.206 |
+
+Prototype accuracy (top-1, top-3) improves, the nearest neighbour (kNN-1) peaks at epoch 2,
+and MAP@R falls every epoch. Training diagnostics of the indexed vector (before the projector),
+averaged per epoch:
+
+| Epoch | SupCon | SSL | cos same class | cos other class | gap | GeM p | effective rank |
+|---|---|---|---|---|---|---|---|
+| P 1 | 0.80 | 1.48 | 0.61 | 0.44 | 0.18 | 3.16 | 59.6 |
+| P 3 | 0.77 | 1.14 | 0.61 | 0.46 | 0.15 | 3.40 | 60.5 |
+| P 6 | 0.65 | 1.05 | 0.65 | 0.56 | 0.09 | 3.40 | 58.0 |
+| J 6 | 0.59 | 1.02 | 0.70 | 0.65 | 0.05 | 3.57 | 55.8 |
+
+Both losses keep falling, yet in the indexed space the mean cosine between boxes of different
+classes rises faster than the one within a class. None of the explanations below has been
+tested; they are ordered by how well they fit these two tables.
+
+1. **The loss sees the projector output, the metric sees its input.** The MLP projector only
+   needs the class to be recoverable from the indexed vector, not arranged by cosine. As it gets
+   better at that, nothing holds the cosine geometry of its input in place. Class means stay
+   apart, so the prototype scores survive; MAP@R needs every same-class box ranked above every
+   other box, which is exactly the property the shrinking gap measures.
+2. **A growing shared component.** Cells are non-negative (BN, ReLU), so every cosine is
+   positive, and the cosine between classes rose from 0.44 to 0.56 (0.65 in J). GeM p rose from
+   3.0 to 3.4 (3.57 in J), so a box vector leans on fewer, stronger cells, and the effective
+   rank fell slightly. A common direction squeezes all cosines into a narrow band: the first
+   neighbour and the class means hold, the order deep in the list (R is in the thousands for
+   small-vehicle) turns to noise first. The projector's first layer can subtract a common
+   offset, so the loss does not punish it.
+3. **The SSL term does what it was asked to.** Half of the loss treats every other box as a
+   negative, same class included, and the hardest of these are same-class boxes of one scene.
+   The SSL loss fell the most (1.48 to 1.05). That spreads a class out, which keeps intra-class
+   structure but is the opposite of what MAP@R rewards.
+4. **Per-scene islands.** In a batch, most SupCon positives of a box come from its own image
+   (up to 12 per class per image), so "same class" can be learnt partly as "same class in this
+   scene". The metric leaves the query's own image out of the gallery, so a class made of
+   per-scene islands still has a correct first neighbour but a poor MAP@R. The memory bank adds
+   positives from other images, but as stale vectors without gradient.
+5. **Where the average comes from.** MAP@R is a macro mean with R equal to the class size, so
+   the fall may sit in a few large classes. `classwise` reports top-1 per class only, so this
+   is not known yet.
+6. **Joint training adds a linear pull.** In J the detection loss shapes the same cls towers
+   for a sigmoid classifier, which rewards linear separability, not cosine compactness. This
+   fits J having the best top-1 and the worst MAP@R.
+
+What would separate them:
+
+- MAP@R of the projector output on the same boxes (1);
+- MAP@R after subtracting the gallery mean and renormalising (2);
+- a short run with `lambda_sup: 1.0`, and one with same-class boxes removed from the SSL
+  negatives (3);
+- MAP@R with the own image kept in the gallery, and with one box per class and image as
+  queries (4);
+- per-class MAP@R and precision at 10 / 50, which is closer to what a similarity search shows
+  than MAP@R with R in the thousands (5).
+
+Until this is settled: the neighbour search in qgis_annotations depends on the neighbour
+ranking, so for that use select the checkpoint with `save_best: retrieval/knn1` (or
+`retrieval/map_r`), both with `rule: greater`, instead of `retrieval/top1`. With top-1 the run kept epoch 5; by kNN-1 it
+would have kept epoch 2. F and J were started from epoch 6 because the run script loads the
+last epoch. These numbers are on `val_mini`; the comparison with the baseline's `head_cls`
+features on the test split is in the retrieval tables that follow the remaining run.
+
 ## Stride in the qgis_annotations UI
 
 "Stride" there is the similarity service's `out_stride`: source pixels per grid cell,
