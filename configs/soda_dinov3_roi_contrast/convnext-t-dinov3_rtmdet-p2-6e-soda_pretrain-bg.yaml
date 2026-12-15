@@ -1,0 +1,24 @@
+# PB: P with background boxes as negatives of both contrastive terms. Per object read, one
+# box that holds no object (rotated IoU < 0.3 with every object): half near misses (an
+# object's box moved 0.75-1.5 sizes away), half anywhere in the image. The round 2 frozen
+# runs showed that P's encoder classifies objects well but cannot tell them from background
+# or place them; these negatives ask for both.
+#
+# background_weight 1: under the class-averaged SupCon denominator the background is one
+# more class with the say of any object class; in the instance term each background box
+# is one negative. A larger weight would let one heterogeneous "class" dominate the nine
+# object classes.
+_base_: ./convnext-t-dinov3_rtmdet-p2-6e-soda_pretrain.yaml
+
+model:
+  embed_head:
+    sampling:
+      background:
+        ratio: 1.0          # background boxes per object box read
+        min_per_image: 8
+        max_per_image: 48
+        max_iou: 0.3
+        hard_fraction: 0.5
+        hard_shift: [0.75, 1.5]
+    loss:
+      background_weight: 1.0

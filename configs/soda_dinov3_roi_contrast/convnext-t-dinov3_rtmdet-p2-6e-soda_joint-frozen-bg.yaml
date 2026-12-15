@@ -1,0 +1,19 @@
+# JZB: JZ (joint, neck and class towers frozen) started from PB instead of P, with the
+# same background negatives in its contrastive term. Compared with JZ, it tells whether
+# background negatives in pre-training make the frozen encoder usable for detection.
+_base_: ./convnext-t-dinov3_rtmdet-p2-6e-soda_joint-frozen.yaml
+
+load_from: work_dirs/soda_dinov3_roi_contrast/convnext-t-dinov3_rtmdet-p2-6e-soda_pretrain-bg/epoch_6.pth
+
+model:
+  embed_head:
+    sampling:
+      background:
+        ratio: 1.0
+        min_per_image: 8
+        max_per_image: 48
+        max_iou: 0.3
+        hard_fraction: 0.5
+        hard_shift: [0.75, 1.5]
+    loss:
+      background_weight: 1.0

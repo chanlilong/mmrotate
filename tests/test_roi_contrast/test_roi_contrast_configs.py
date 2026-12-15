@@ -45,8 +45,10 @@ def test_every_run_has_a_config() -> None:
             f'{STEM}_finetune-lowlr',
             f'{STEM}_joint',
             f'{STEM}_joint-frozen',
+            f'{STEM}_joint-frozen-bg',
             f'{STEM}_lpft',
             f'{STEM}_pretrain',
+            f'{STEM}_pretrain-bg',
             f'{STEM}_pretrain-holdout',
         ]
     )

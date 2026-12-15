@@ -22,6 +22,11 @@
 #   tools/roi_contrast/run_experiments.sh probe            # box linear probe of every checkpoint
 #   tools/roi_contrast/run_experiments.sh round2           # the above, then eval and collect
 #
+# Round 3, background boxes as negatives (README, "Background negatives"):
+#   tools/roi_contrast/run_experiments.sh pretrain-bg      # PB: P with background negatives
+#   tools/roi_contrast/run_experiments.sh joint-frozen-bg  # JZB: JZ started from PB
+#   tools/roi_contrast/run_experiments.sh round3           # the two, then eval, probe, collect
+#
 # Env: IMAGE (docker image; the box-retrieval step needs nothing more than the dev image),
 # WORK (work dir root), GPU (device id), BASELINE (the baseline run's directory),
 # CFG_OPTIONS (extra --cfg-options), DOCKER_ARGS (extra `docker run` arguments).
@@ -47,6 +52,8 @@ JOINT_FROZEN=$CFG/${STEM}_joint-frozen.yaml
 BASE_FROZEN=$CFG/${STEM}_baseline-frozen.yaml
 LPFT=$CFG/${STEM}_lpft.yaml
 LOWLR=$CFG/${STEM}_finetune-lowlr.yaml
+PRETRAIN_BG=$CFG/${STEM}_pretrain-bg.yaml
+JOINT_FROZEN_BG=$CFG/${STEM}_joint-frozen-bg.yaml
 # B's checkpoint reduced to backbone, neck and class towers (BZ starts from it).
 BASE_ENCODER=$WORK/baseline_encoder.pth
 # Classes H holds out of SupCon: helicopter, large-vehicle, windmill.
@@ -153,7 +160,8 @@ step() {
                 retrieval "$JOINT" "$WORK/${STEM}_joint/epoch_6.pth" joint --novel $NOVEL
                 retrieval "$FINETUNE" "$WORK/${STEM}_finetune/epoch_6.pth" finetune --novel $NOVEL
                 local name cfg
-                for name in finetune-frozen joint-frozen baseline-frozen lpft finetune-lowlr; do
+                for name in finetune-frozen joint-frozen baseline-frozen lpft finetune-lowlr \
+                    pretrain-bg joint-frozen-bg; do
                     cfg=$CFG/${STEM}_$name.yaml
                     [[ -f $WORK/${STEM}_$name/epoch_6.pth ]] || continue
                     retrieval "$cfg" "$WORK/${STEM}_$name/epoch_6.pth" "$name" --novel $NOVEL
@@ -185,6 +193,13 @@ step() {
             train "$LOWLR" 6 load_from="$WORK/${STEM}_pretrain/epoch_6.pth"
             test_run "$LOWLR" 6
             ;;
+        pretrain-bg)
+            train "$PRETRAIN_BG" 6
+            ;;
+        joint-frozen-bg)
+            train "$JOINT_FROZEN_BG" 6 load_from="$WORK/${STEM}_pretrain-bg/epoch_6.pth"
+            test_run "$JOINT_FROZEN_BG" 6
+            ;;
         probe)
             probe "$BASELINE/$STEM.yaml" "$BASELINE/epoch_6.pth" baseline head_cls backbone
             probe "$PRETRAIN" "$WORK/${STEM}_pretrain/epoch_6.pth" pretrain head_cls embed
@@ -192,10 +207,11 @@ step() {
             probe "$JOINT" "$WORK/${STEM}_joint/epoch_6.pth" joint head_cls embed
             probe "$FINETUNE" "$WORK/${STEM}_finetune/epoch_6.pth" finetune head_cls
             local name readings
-            for name in finetune-frozen joint-frozen baseline-frozen lpft finetune-lowlr; do
+            for name in finetune-frozen joint-frozen baseline-frozen lpft finetune-lowlr \
+                pretrain-bg joint-frozen-bg; do
                 [[ -f $WORK/${STEM}_$name/epoch_6.pth ]] || continue
                 readings=head_cls
-                [[ $name == joint-frozen ]] && readings="head_cls embed"
+                [[ $name == joint-frozen* || $name == pretrain-bg ]] && readings="head_cls embed"
                 # shellcheck disable=SC2086
                 probe "$CFG/${STEM}_$name.yaml" "$WORK/${STEM}_$name/epoch_6.pth" "$name" $readings
             done
@@ -204,7 +220,7 @@ step() {
             in_docker python tools/roi_contrast/collect_results.py "$WORK" --baseline "$BASELINE"
             ;;
         *)
-            sed -n '3,28p' "$0"
+            sed -n '3,33p' "$0"
             exit 1
             ;;
     esac
@@ -216,6 +232,10 @@ if [[ ${1:-} == all ]]; then
     done
 elif [[ ${1:-} == round2 ]]; then
     for s in frozen baseline-frozen lpft lowlr joint-frozen eval probe collect; do
+        step "$s"
+    done
+elif [[ ${1:-} == round3 ]]; then
+    for s in pretrain-bg joint-frozen-bg eval probe collect; do
         step "$s"
     done
 else

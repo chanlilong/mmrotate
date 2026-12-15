@@ -11,7 +11,13 @@
   in the batch weighs as much as one with three. BCL's prototypes and logit compensation
   are left out on purpose: they only serve seen-class accuracy.
 
-There is no background class.
+Background (optional): box vectors of regions that hold no object enter both
+denominators as negatives only, never as anchors or positives, scaled by
+``background_weight``. In the class-averaged SupCon they form one more class (so a weight of
+1 gives the background as much say as any object class); in the instance term each one is
+a negative like another object, times the weight. A detector has to reject background at
+every position, and without these negatives the loss never asks the features to tell an
+object from its surroundings.
 """
 
 from __future__ import annotations
@@ -34,6 +40,8 @@ def instance_info_nce(
     weights: Tensor | None = None,
     temperature: float = 0.1,
     memory: Tensor | None = None,
+    background: Tensor | None = None,
+    background_weight: float = 1.0,
 ) -> Tensor:
     """Self-supervised term: an object's other embeddings against everything else.
 
@@ -43,6 +51,8 @@ def instance_info_nce(
         weights: ``[N]`` anchor weights (the IoU of a jittered box), default 1.
         temperature: Softmax temperature.
         memory: ``[M, d]`` unit embeddings of earlier batches, negatives only.
+        background: ``[B, d]`` unit embeddings of background boxes, negatives only.
+        background_weight: Each background negative counts this many times.
     """
     n = z.shape[0]
     weights = z.new_ones(n) if weights is None else weights.to(z.dtype)
@@ -52,7 +62,11 @@ def instance_info_nce(
     logits = z @ cand.T / temperature
     eye = torch.eye(n, cand.shape[0], dtype=torch.bool, device=z.device)
     logits = logits.masked_fill(eye, float('-inf'))
-    log_prob = logits - torch.logsumexp(logits, dim=1, keepdim=True)
+    denom = torch.logsumexp(logits, dim=1, keepdim=True)
+    if background is not None and background.shape[0] > 0 and background_weight > 0:
+        bg = z @ background.to(z).T / temperature + math.log(background_weight)
+        denom = torch.logaddexp(denom, torch.logsumexp(bg, dim=1, keepdim=True))
+    log_prob = logits - denom
     pos = torch.zeros_like(eye)
     pos[:, :n] = (instances[:, None] == instances[None, :]) & ~eye[:, :n]
     n_pos = pos.sum(dim=1)
@@ -68,6 +82,8 @@ def class_averaged_supcon(
     memory: Tensor | None = None,
     memory_labels: Tensor | None = None,
     class_averaging: bool = True,
+    background: Tensor | None = None,
+    background_weight: float = 1.0,
 ) -> Tensor:
     """Supervised term: an object's class against the other classes.
 
@@ -82,6 +98,10 @@ def class_averaged_supcon(
         memory, memory_labels: Embeddings and classes of earlier batches; they are
             positives and negatives, never anchors.
         class_averaging: Average each class in the denominator (BCL). Off: plain SupCon.
+        background: ``[B, d]`` unit embeddings of background boxes: negatives of every
+            anchor, averaged as one class when ``class_averaging`` is on.
+        background_weight: Weight of that class (or of each background box without
+            class averaging) in the denominator.
     """
     n = z.shape[0]
     weights = z.new_ones(n) if weights is None else weights.to(z.dtype)
@@ -105,8 +125,15 @@ def class_averaged_supcon(
     # An anchor with no usable candidate gets a harmless row (it is no anchor below).
     has_any = usable.any(dim=1, keepdim=True)
     terms = torch.where(has_any, terms.masked_fill(~usable, float('-inf')), torch.zeros_like(sim))
+    denom = torch.logsumexp(terms, dim=1, keepdim=True)
+    if background is not None and background.shape[0] > 0 and background_weight > 0:
+        bg = z @ background.to(z).T / temperature + math.log(background_weight)
+        if class_averaging:
+            bg = bg - math.log(background.shape[0])
+        bg_term = torch.logsumexp(bg, dim=1, keepdim=True)
+        denom = torch.where(has_any, torch.logaddexp(denom, bg_term), denom)
     # The positives keep their plain similarity in the numerator.
-    log_prob = sim - torch.logsumexp(terms, dim=1, keepdim=True)
+    log_prob = sim - denom
     n_pos = same.sum(dim=1)
     per_anchor = -(log_prob.masked_fill(~same, 0.0)).sum(dim=1) / n_pos.clamp_min(1)
     valid = (n_pos > 0) & (labels >= 0)
@@ -126,6 +153,14 @@ def effective_rank(x: Tensor) -> Tensor:
     p = s / s.sum().clamp_min(1e-12)
     entropy = -(p * torch.log(p.clamp_min(1e-12))).sum()
     return x.new_tensor(math.exp(float(entropy)))
+
+
+@torch.no_grad()
+def background_cosine(x: Tensor, background: Tensor) -> Tensor:
+    """Mean cosine of unit ``x`` (objects) with unit ``background`` vectors."""
+    if x.shape[0] == 0 or background.shape[0] == 0:
+        return x.new_tensor(float('nan'))
+    return (x @ background.to(x).T).mean()
 
 
 @torch.no_grad()
