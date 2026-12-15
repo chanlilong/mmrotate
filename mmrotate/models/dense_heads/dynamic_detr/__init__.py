@@ -1,0 +1,26 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Dynamic DETR (Dai et al., ICCV 2021) for rotated boxes.
+
+``DynamicEncoder`` is a neck, ``RotatedDynamicDETRHead`` holds the decoder and the losses, so
+the detector is a plain ``mmdet.SingleStageDetector``. ``QueryRankingDynamicSoftLabelAssigner``
+is NWD-DSL-RKA for object queries. ``RiODynamicDecoder`` is the decoder with RiO-DETRv2's
+queries, box outputs and matching, for ``RotatedRiODETRHead``.
+See ``configs/dynamic_detr/README.md``.
+"""
+
+from .decoder import DynamicDecoder, DynamicDecoderStage
+from .encoder import DynamicEncoder
+from .head import RotatedDynamicDETRHead
+from .query_assigner import QueryRankingDynamicSoftLabelAssigner
+from .rio_decoder import RiODynamicDecoder
+from .roi_pool import MultiLevelRotatedRoIPool
+
+__all__ = [
+    'DynamicDecoder',
+    'DynamicDecoderStage',
+    'DynamicEncoder',
+    'MultiLevelRotatedRoIPool',
+    'QueryRankingDynamicSoftLabelAssigner',
+    'RiODynamicDecoder',
+    'RotatedDynamicDETRHead',
+]

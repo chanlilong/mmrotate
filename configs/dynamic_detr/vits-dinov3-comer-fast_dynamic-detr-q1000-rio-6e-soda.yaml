@@ -1,0 +1,36 @@
+# Dynamic DETR (Dai et al., ICCV 2021) made for rotated boxes with parts of RiO-DETRv2: queries
+# start from the 1000 most confident locations, the position embedding has no angle, boxes are
+# refined through side and angle distributions, whose certainty corrects the scores, with RiO's
+# denoising, one-to-one matching (class + KLD + Hausdorff) and losses. No NMS.
+# Kept from Dynamic DETR: the 6-layer encoder, 6 decoder stages, RoI pooling (rotated) and the
+# per-query filters. Everything else is the RiO-DETRv2 config.
+_base_: ../rio_detr/vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda.yaml
+
+model:
+  backbone: {with_cp: true, vit_with_cp: true}  # fits 24 GB with the encoder; exact, only slower
+  neck:
+    - type: mmdet.CSPNeXtPAFPN
+      in_channels: [384, 384, 384, 384]
+      out_channels: 256
+      num_csp_blocks: 1
+      expand_ratio: 0.5
+      norm_cfg: {type: BN}
+      act_cfg: {type: SiLU, inplace: true}
+    - type: DynamicEncoder
+      channels: 256
+      num_layers: 6
+      with_cp: true  # fits 24 GB; exact, only slower
+  bbox_head:
+    decoder:
+      _delete_: true
+      type: RiODynamicDecoder
+      num_layers: 6
+      num_heads: 4
+      feedforward_channels: 2048
+      dropout: 0.1
+      with_cp: true
+
+optim_wrapper:
+  paramwise_cfg:
+    custom_keys:
+      neck.1: {lr_mult: 0.25, decay_mult: 0.002}

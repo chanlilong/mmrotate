@@ -1,0 +1,64 @@
+# Dynamic DETR (Dai et al., ICCV 2021) with rotated boxes and 1000 queries, on the frozen
+# DINOv3 ViT-S/16 + fast CoMer backbone (the tov-exactvit recipe, full width). Data, backbone,
+# neck type, EMA, bf16 and the 6-epoch schedule are those of the RTMDet runs it is compared with;
+# the encoder, head, their learning rate and the gradient clip are Dynamic DETR's.
+# See README.md for the differences from the paper.
+_base_: ../comer_fast/vits-dinov3-comer-fast-tov-exactvit_rtmdet-p2-nwd-dsl-rka-6e-soda.yaml
+
+model:
+  type: mmdet.SingleStageDetector
+  backbone: {with_cp: true, vit_with_cp: true}  # fits 24 GB with the encoder; exact, only slower
+  neck:
+    # The baselines' neck (same P2-P5 levels and settings), except for 256 output channels,
+    # the paper's encoder / decoder width, instead of 128. The paper's FPN also has a P6, but
+    # at 800 px no box is large enough to be pooled from it.
+    - type: mmdet.CSPNeXtPAFPN
+      in_channels: [384, 384, 384, 384]
+      out_channels: 256
+      num_csp_blocks: 1
+      expand_ratio: 0.5
+      norm_cfg: {type: BN}
+      act_cfg: {type: SiLU, inplace: true}
+    - type: DynamicEncoder
+      channels: 256
+      num_layers: 6
+      with_cp: true  # fits 24 GB; exact, only slower
+  bbox_head:
+    _delete_: true
+    type: RotatedDynamicDETRHead
+    num_classes: 9
+    num_queries: 1000
+    channels: 256
+    strides: [4, 8, 16, 32]
+    decoder: {num_stages: 6, num_heads: 4, feedforward_channels: 2048, dropout: 0.1, with_cp: true}
+    loss_cls: {type: mmdet.QualityFocalLoss, use_sigmoid: true, beta: 2.0, loss_weight: 1.0}
+    loss_bbox: {type: mmdet.L1Loss, loss_weight: 5.0}
+    loss_iou: {type: GDLoss, loss_type: kld, fun: log1p, tau: 1.0, loss_weight: 2.0}
+  train_cfg:
+    _delete_: true
+    # Stage 1: every query starts as the full image, so a one-to-one matching over all
+    # queries has to spread them out.
+    first_assigner:
+      type: FastHungarianAssigner
+      repair: full
+      point_prior_scale: null
+      box_cost: nwd
+      nwd_constant: 16.6
+    # Stages 2-6: NWD-DSL-RKA on the predicted boxes. topk 5 bounds dynamic k (RTMDet's 13
+    # would spend the 1000 queries on fewer than 100 objects).
+    assigner:
+      type: QueryRankingDynamicSoftLabelAssigner
+      topk: 5
+      min_dynamic_k: 3
+      rka_topk: 3
+      rka_calculator: {type: RBboxNWD2D, constant: 16.6}
+      iou_calculator: {type: RBboxOverlaps2D}
+  # test_cfg is inherited: min_dynamic_k 3 trains duplicates, so NMS stays on.
+
+# Encoder and decoder at 1e-4 (the reference), the neck and the adapter at the baselines' 4e-4.
+optim_wrapper:
+  paramwise_cfg:
+    custom_keys:
+      neck.1: {lr_mult: 0.25}
+      bbox_head: {lr_mult: 0.25}
+  clip_grad: {max_norm: 1.0, norm_type: 2}

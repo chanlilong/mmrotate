@@ -2,11 +2,13 @@
 from .angle_branch_retina_head import AngleBranchRetinaHead
 from .cfa_head import CFAHead
 from .dcfl import RotatedDCFLHead, RotatedRTMDetSepBNDCFLHead
+from .dynamic_detr import DynamicEncoder, RotatedDynamicDETRHead
 from .h2rbox_head import H2RBoxHead
 from .h2rbox_v2_head import H2RBoxV2Head
 from .oriented_reppoints_head import OrientedRepPointsHead
 from .oriented_rpn_head import OrientedRPNHead
 from .r3_head import R3Head, R3RefineHead
+from .rio_detr import RiODeformableDecoder, RotatedRiODETRHead
 from .rotated_atss_head import RotatedATSSHead
 from .rotated_fcos_head import RotatedFCOSHead
 from .rotated_reppoints_head import RotatedRepPointsHead
@@ -22,5 +24,7 @@ __all__ = [
     'RotatedFCOSHead', 'OrientedRepPointsHead', 'R3Head', 'R3RefineHead',
     'S2AHead', 'S2ARefineHead', 'CFAHead', 'H2RBoxHead', 'H2RBoxV2Head',
     'RotatedRTMDetHead', 'RotatedRTMDetSepBNHead', 'RotatedDCFLHead',
-    'RotatedRTMDetSepBNDCFLHead', 'FastTargetsRotatedRTMDetSepBNHead'
+    'RotatedRTMDetSepBNDCFLHead', 'FastTargetsRotatedRTMDetSepBNHead',
+    'DynamicEncoder', 'RotatedDynamicDETRHead', 'RotatedRiODETRHead',
+    'RiODeformableDecoder'
 ]
