@@ -39,9 +39,16 @@ def test_every_run_has_a_config() -> None:
     assert names == sorted(
         [
             'convnext-t-dinov3_rtmdet-p2-12e-soda',
+            f'{STEM}_baseline-frozen',
             f'{STEM}_finetune',
+            f'{STEM}_finetune-frozen',
+            f'{STEM}_finetune-lowlr',
             f'{STEM}_joint',
+            f'{STEM}_joint-frozen',
+            f'{STEM}_joint-frozen-bg',
+            f'{STEM}_lpft',
             f'{STEM}_pretrain',
+            f'{STEM}_pretrain-bg',
             f'{STEM}_pretrain-holdout',
         ]
     )

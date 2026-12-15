@@ -16,6 +16,7 @@ on the grid a service sends. The ReLU keeps the cells non-negative, which GeM ne
 
 from __future__ import annotations
 
+import math
 import random
 import zlib
 from collections.abc import Sequence
@@ -29,8 +30,14 @@ from torch import Tensor, nn
 
 from mmrotate.registry import MODELS
 
-from .boxes import as_rboxes, jitter_with_iou, sample_balanced
-from .losses import class_averaged_supcon, class_cosines, effective_rank, instance_info_nce
+from .boxes import as_rboxes, jitter_with_iou, sample_background, sample_balanced
+from .losses import (
+    background_cosine,
+    class_averaged_supcon,
+    class_cosines,
+    effective_rank,
+    instance_info_nce,
+)
 from .memory import CrossBatchMemory
 from .roi_pool import RotatedRoIGeM, grid_cells
 from .views import BatchViewAugment
@@ -87,12 +94,18 @@ class RoIEmbedHead(BaseModule):
         projector: ``{hidden, out}`` of the MLP in front of the losses.
         sampling: ``max_per_image`` and ``max_per_class`` boxes, ``num_jitter`` loose
             copies of each, their ``jitter_scale`` / ``jitter_shift`` / ``jitter_angle``
-            and the ``min_iou`` a copy must keep.
+            and the ``min_iou`` a copy must keep. ``background`` (default None: off) adds
+            boxes that hold no object as negatives: ``ratio`` of them per object read
+            (at least ``min_per_image``, at most ``max_per_image``), rotated IoU under
+            ``max_iou`` with every object, ``hard_fraction`` of them near misses
+            (:func:`sample_background`).
         views: :class:`BatchViewAugment` arguments.
         loss: ``lambda_sup`` (share of SupCon; the rest is the self-supervised term),
             ``temperature``, ``class_averaging``, ``iou_weighted``, ``loss_weight`` and
             ``ignore_classes`` (class indices left out of SupCon: their boxes only take
             part in the self-supervised term, like unlabelled objects).
+            ``background_weight`` scales the background negatives in both terms (see
+            :mod:`.losses`); it only matters with ``sampling.background``.
         memory: :class:`CrossBatchMemory` arguments (``size``, ``start_iter``).
         init_cfg: Standard mmengine init config.
     """
@@ -158,8 +171,20 @@ class RoIEmbedHead(BaseModule):
             'jitter_shift': 0.15,
             'jitter_angle': 15.0,
             'min_iou': 0.7,
+            'background': None,
             **(sampling or {}),
         }
+        bg = self.sampling['background']
+        if bg is not None:
+            self.sampling['background'] = {
+                'ratio': 1.0,
+                'min_per_image': 8,
+                'max_per_image': 48,
+                'max_iou': 0.3,
+                'hard_fraction': 0.5,
+                'hard_shift': (0.75, 1.5),
+                **dict(bg),
+            }
         self.view_aug = BatchViewAugment(**(views or {}))
         self.loss_cfg = {
             'lambda_sup': 0.5,
@@ -168,10 +193,13 @@ class RoIEmbedHead(BaseModule):
             'iou_weighted': True,
             'loss_weight': 1.0,
             'ignore_classes': (),
+            'background_weight': 1.0,
             **(loss or {}),
         }
         if not 0 <= self.loss_cfg['lambda_sup'] <= 1:
             raise ValueError('lambda_sup must be within [0, 1]')
+        if self.loss_cfg['background_weight'] < 0:
+            raise ValueError('background_weight must be >= 0')
         self.memory = CrossBatchMemory(**(memory or {}))
 
     # ------------------------------------------------------------------ dense embedding
@@ -268,6 +296,31 @@ class RoIEmbedHead(BaseModule):
             labels.append(lab[keep])
         return boxes, labels
 
+    def _background(self, data_samples: SampleList, boxes: Sequence[Tensor]) -> Tensor:
+        """RoIs ``[K, 6]`` (batch index, rbox) of background boxes of the first view."""
+        cfg = self.sampling['background']
+        rois = []
+        for i, (sample, picked) in enumerate(zip(data_samples, boxes, strict=True)):
+            gt = as_rboxes(sample.gt_instances.bboxes).float()
+            gt = gt[(gt[:, 2] > 0) & (gt[:, 3] > 0)]
+            if not len(picked):
+                continue
+            num = max(int(cfg['min_per_image']), math.ceil(cfg['ratio'] * len(picked)))
+            num = min(num, int(cfg['max_per_image']))
+            hw = sample.metainfo.get('img_shape', sample.metainfo.get('pad_shape'))
+            b = sample_background(
+                gt,
+                (int(hw[0]), int(hw[1])),
+                num,
+                max_iou=cfg['max_iou'],
+                hard_fraction=cfg['hard_fraction'],
+                hard_shift=tuple(cfg['hard_shift']),
+            )
+            rois.append(torch.cat([b.new_full((len(b), 1), float(i)), b], dim=1))
+        if not rois:
+            return boxes[0].new_zeros(0, 6) if len(boxes) else torch.zeros(0, 6)
+        return torch.cat(rois)
+
     def _view(
         self, dense: Tensor, boxes: Sequence[Tensor], present: Sequence[Tensor], stride: int
     ) -> tuple[Tensor, Tensor, Tensor]:
@@ -336,6 +389,11 @@ class RoIEmbedHead(BaseModule):
             e1, obj1, w1 = self._view(dense1.float(), boxes, everywhere, strides[0])
             e2, obj2, w2 = self._view(dense2.float(), boxes2, inside, strides[1])
             e, obj = torch.cat([e1, e2]), torch.cat([obj1, obj2])
+            e_bg = e.new_zeros(0, e.shape[1])
+            if self.sampling['background'] is not None:
+                bg_rois = self._background(batch_data_samples, boxes)
+                if len(bg_rois):
+                    e_bg = self.embed_boxes(dense1.float(), bg_rois.to(e.device), strides[0])
             weights = torch.cat([w1, w2]) if cfg['iou_weighted'] else None
             cls = torch.cat(labels)[obj]
             for c in cfg['ignore_classes']:
@@ -345,17 +403,33 @@ class RoIEmbedHead(BaseModule):
                     p.sum() for p in self.projector.parameters()
                 ) * 0
                 return {'loss_supcon': zero, 'loss_ssl': zero.clone()}
-            z = F.normalize(self.projector(e), dim=1)
+            # One projector pass, so its batch norm sees objects and background together.
+            z_all = F.normalize(self.projector(torch.cat([e, e_bg])), dim=1)
+            z, z_bg = z_all[: e.shape[0]], z_all[e.shape[0] :]
             mem_z, mem_cls = self.memory.read() if self.training else (None, None)
-            tau = cfg['temperature']
-            ssl = instance_info_nce(z, obj, weights, tau, mem_z)
+            tau, w_bg = cfg['temperature'], float(cfg['background_weight'])
+            ssl = instance_info_nce(z, obj, weights, tau, mem_z, z_bg, w_bg)
             sup = class_averaged_supcon(
-                z, cls, weights, tau, mem_z, mem_cls, class_averaging=cfg['class_averaging']
+                z,
+                cls,
+                weights,
+                tau,
+                mem_z,
+                mem_cls,
+                class_averaging=cfg['class_averaging'],
+                background=z_bg,
+                background_weight=w_bg,
             )
             if self.training:
                 self.memory.write(z, cls)
             lam, scale = cfg['lambda_sup'], cfg['loss_weight']
             same, other = class_cosines(e.detach(), cls)
+            extra = {}
+            if self.sampling['background'] is not None:
+                extra = {
+                    'cos_bg': background_cosine(e.detach(), e_bg.detach()),
+                    'num_bg': e.new_tensor(float(e_bg.shape[0])),
+                }
             return {
                 'loss_supcon': sup * lam * scale,
                 'loss_ssl': ssl * (1 - lam) * scale,
@@ -364,4 +438,5 @@ class RoIEmbedHead(BaseModule):
                 'cos_same': same,
                 'cos_other': other,
                 'num_rois': e.new_tensor(float(e.shape[0])),
+                **extra,
             }

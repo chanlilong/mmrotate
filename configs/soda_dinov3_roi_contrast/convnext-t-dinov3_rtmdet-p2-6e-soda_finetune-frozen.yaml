@@ -1,0 +1,19 @@
+# FZ: the SupCon paper's linear protocol on the detector. Started from P like F, but the
+# neck and the class towers (P's "encoder") stay frozen, batch norm included: only the
+# classifier (bbox_head.rtm_cls, a 1x1 conv per level) and the box branch (reg_convs,
+# rtm_reg, rtm_ang) train. Compare with BZ, the same protocol on the baseline's encoder.
+_base_: ./convnext-t-dinov3_rtmdet-p2-6e-soda_finetune.yaml
+
+custom_imports:
+  imports: [mmrotate.roi_contrast]
+  allow_failed_imports: false
+
+# A list replaces the base's: the EMA hook is repeated as it is there.
+custom_hooks:
+  - type: EMAHook
+    ema_type: mmdet.ExpMomentumEMA
+    momentum: 0.0002
+    update_buffers: true
+    priority: 49
+  - type: FreezeModulesHook
+    modules: [neck, bbox_head.cls_convs]

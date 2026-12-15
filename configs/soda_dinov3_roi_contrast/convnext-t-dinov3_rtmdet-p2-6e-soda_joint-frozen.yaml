@@ -1,0 +1,14 @@
+# JZ: the joint run (J) with the neck and the class towers frozen, as FZ. The contrastive
+# loss can then train only the embedding head, which does not feed detection: detection
+# should match FZ up to noise. What JZ adds is the embedding head re-trained on fixed
+# towers, i.e. whether the `embed` map still ranks boxes worse than the towers under it.
+_base_: ./convnext-t-dinov3_rtmdet-p2-6e-soda_joint.yaml
+
+custom_hooks:
+  - type: EMAHook
+    ema_type: mmdet.ExpMomentumEMA
+    momentum: 0.0002
+    update_buffers: true
+    priority: 49
+  - type: FreezeModulesHook
+    modules: [neck, bbox_head.cls_convs]

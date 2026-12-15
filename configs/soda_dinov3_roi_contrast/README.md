@@ -1,436 +1,193 @@
-# RoI-contrastive pre-training (SupCon + SSL) of a detector's box embedding
+# Contrastive pre-training for a rotated-box detector
 
-Pre-train an RTMDet-style detector so that its features, read over a rotated box, are a
-vector that finds other boxes of the same kind. The recipe is the one `GUIDE.md` (repo root)
-argues for: supervised contrastive learning mixed with an instance-level self-supervised
-term, on box vectors pooled with a rotated RoI align and GeM, with an expendable projector in
-front of the losses and the vector *before* it indexed.
+We trained a detector's features so that **boxes of the same class look alike**, and asked two
+questions: does that make the detector better, and does it make searching for similar boxes
+better (as qgis_annotations does)?
 
-The vectors are made for the box similarity of qgis_annotations (*Box vectors*, the *Look*
-suggestions of its class picker), so the embedding is a dense map that the similarity API
-serves and that qgis_annotations pools itself.
+## The answer
 
-**Outcome on SODA-A** (details under *Results*): the pre-training does not improve detection
-(36.1 to 36.2 mAP against 36.0; twice the epochs gives 38.3). It does improve the class
-towers as box features (MAP@R 0.735 to 0.826 at `head_cls` level 0 in the joint run, with the
-detector unchanged). The dense `embed` map built on top of them is worse than the towers
-themselves and should not be served as it is.
+| Question | Answer |
+|---|---|
+| Does it improve detection? | **No.** Training the plain detector for longer works better. |
+| Does it improve box search? | **Yes, clearly**, but only if the contrastive loss stays on while the detector trains. |
+| Can the pre-trained layers be frozen, as in the SupCon paper? | **No.** Detection collapses, from 36 to 10 mAP. |
+| Does showing it background boxes help? | It helps the frozen detector a little (10 to 15 mAP) and makes box search worse. |
 
-The code is the self-contained package `mmrotate/roi_contrast/`, loaded through
-`custom_imports`; no upstream file is touched. It wraps an existing detector config and is
-not tied to a dataset or a backbone.
+The runs that matter, on SODA-A:
 
-## What is trained
+| How the model was trained | Epochs | Detection (mAP) | Box search (0 to 1) |
+|---|---|---|---|
+| Plain detector | 6 | 36.0 | 0.765 |
+| Plain detector, trained longer | 12 | **38.3** | not measured |
+| Pre-train, then train the plain detector | 6 + 6 | 36.1 | 0.763 |
+| **Pre-train, then train detector and contrastive loss together** | 6 + 6 | 36.2 | **0.864** |
 
+- **Detection** is mAP on the SODA-A test split.
+- **Box search** answers: if I search with one box, how much of the top of the list is the same
+  class? 1 is perfect. (It is MAP@R, averaged over 8 classes. Helicopter is left out because
+  the test sample has only 4.)
+
+**What to use**
+
+- **You only need detections:** train the plain detector for 12 epochs. Skip pre-training.
+- **You need box search too:** use the last row (`..._joint.yaml`). Detection is as good as the
+  6-epoch detector's, and box search is much better. The price is about 2 mAP against the
+  plain detector trained for the same 12 epochs.
+
+**How sure is this?** Each run was done once, on one dataset, so differences of 0.01 to 0.02 in
+box search or a few tenths of mAP mean nothing. The box search gain (0.10) is well above that.
+
+**Still open:** whether the separate pre-training stage is needed at all. Training the detector
+and the contrastive loss together from the start was never tried, and might do just as well.
+
+## What we learned
+
+**1. Pre-training does not help detection.** After 12 epochs in total, the pre-trained detectors
+reach 36.1 and 36.2 mAP. The plain detector reaches 38.3 in the same 12 epochs.
+
+**2. The contrastive loss is what improves box search, and normal training undoes it.** After
+pre-training alone the score is already 0.863. Six epochs of plain detector training bring it
+back to 0.763, where it started. Keeping the contrastive loss on holds it at 0.864.
+
+**3. Freezing the pre-trained layers does not work for detection.** The SupCon paper freezes the
+trained network and adds a small classifier. We did the same: freeze everything up to the
+classification features, and train only the classifier and the box branch.
+
+| Frozen layers come from | Detection (mAP) |
+|---|---|
+| the plain detector | 36.1 |
+| contrastive pre-training | 10.1 |
+| contrastive pre-training with background boxes | 15.4 |
+
+Freezing is not the problem, since the plain detector's layers lose nothing. The pre-trained
+layers *can* tell classes apart: given the correct boxes, a simple classifier on top is right
+95.6 % of the time, against 94.5 % for the plain detector. But a detector must also ignore
+background and place boxes precisely, and pre-training teaches neither.
+
+**4. Background boxes are not worth adding.** Using empty boxes as "not this" examples raised
+the frozen detector from 10.1 to 15.4 mAP, still far below 36.1. Box search after pre-training
+dropped from 0.863 to 0.823. The classes did not collapse into each other, but they did move
+closer together.
+
+**5. The extra embedding layer should not be used.** Pre-training also trains a layer made for
+box search (`embed`). It scores only 0.22 to 0.39, far worse than the detector's own
+classification features (0.76 to 0.86). Every box search score above uses the detector's
+features.
+
+All tables and the remaining runs are in [RESULTS.md](RESULTS.md).
+
+## Settings for box search (qgis_annotations)
+
+| Setting | Use | Why |
+|---|---|---|
+| Model | `..._joint.yaml`, epoch 6 | best box search, same detections as the 6-epoch detector |
+| Source | `head_cls`, **level 0 only** | the choice that matters most: using all levels costs 0.09 to 0.22 |
+| Stride | 8 | 4 is no better and has four times the cells; 16 is only about 0.01 worse |
+| Pooling | mean or GeM | no real difference |
+
+The similarity API already defaults to this source, level and stride. Changing any of these
+settings means recomputing the stored box vectors. To keep the brush on other settings,
+register the same service twice and point *Box vectors* at the second one.
+
+## How to run it
+
+Serve the recommended model, for detection and box search:
+
+```bash
+RUN=convnext-t-dinov3_rtmdet-p2-6e-soda_joint
+python -m api --config configs/soda_dinov3_roi_contrast/$RUN.yaml \
+    --weights work_dirs/soda_dinov3_roi_contrast/$RUN/epoch_6.pth --gsd 0.5
 ```
-image -> backbone (frozen here) -> neck -> class towers (one per level, strides 4 / 8 / 16 / 32)
-  per level: unit length per cell -> resampled to stride 4 -> side by side (4 x 128 channels)
-  -> 1x1 conv -> BN -> ReLU          the dense embedding (D = 128, non-negative): served by /embed
-  cells(s) = unit(area_pool(unit(.)))  the grid a similarity service sends at stride s
-  box -> rotated RoI align 7 x 7 (2 x 2 samples) -> GeM (p trained, starts at 3) -> unit
-                                     the box vector: what qgis_annotations indexes
-  box vector -> MLP (128 -> 2048 -> 128) -> unit      what the losses see; dropped afterwards
+
+Train the recommended model (finished steps are skipped):
+
+```bash
+tools/roi_contrast/run_experiments.sh pretrain   # 6 epochs, contrastive loss only
+tools/roi_contrast/run_experiments.sh joint      # 6 epochs, detector + contrastive loss, then test
 ```
 
-- **The projection comes before the pooling.** qgis_annotations never sends a box to the
-  service: it asks for the cell grid and reads every box off it (rotated RoI align, pooling,
-  L2). Training pools the same way (`RotatedRoIGeM` is checked against qgis_annotations'
-  `pool` in the tests), so the vector that is trained is the vector that is indexed.
-- **Non-negative cells.** GeM clamps negatives, so the dense map ends in a ReLU and GeM is
-  valid on the qgis_annotations side.
-- **No flip test-time augmentation.** Mean / GeM over a square bin grid does not change when
-  the box is turned by 180 degrees or its sides are swapped (tested).
-- **Loss.** `L = lambda_sup * L_supcon + (1 - lambda_sup) * L_ssl`, `lambda_sup` 0.5, tau 0.1.
-  - Every sampled box gives up to four vectors: two views of the image, and in each the box
-    as labelled and once redrawn loosely (scale 20 %, shift 15 %, angle 15 degrees, kept at
-    rotated IoU >= 0.7 and weighted by it, as in FSCE).
-  - `L_ssl`: instance InfoNCE. The other vectors of the same object are the positives; every
-    other object is a negative, objects of its class included. This is the term that keeps
-    structure inside a class.
-  - `L_supcon`: same-class vectors are the positives, with class-averaged denominators (the
-    useful part of BCL): SODA-A has 358k small vehicles and 1k helicopters. BCL's prototypes
-    and logit compensation are left out on purpose (GUIDE.md).
-  - No background class. Boxes are sampled class-balanced per image.
-  - A cross-batch memory of 8192 projector outputs joins after 1000 iterations.
-- **The second view is made on the GPU** inside the detector (a quarter turn, a mirror, a
-  zoom of 0.8 to 1.25, brightness, contrast, gamma, blur, noise; speckle for SAR is an
-  option). The dataset pipeline is not changed, which is what makes any detection config
-  wrappable.
-- **Stride-robust.** Each view pools its boxes at a grid stride drawn from `pool_strides`
-  (4, 8, 16), with the service's own resampling. The two views of a box usually differ in
-  stride, so agreeing across strides is part of the positive pair.
+Repeat the whole study: `run_experiments.sh all`, then `round2` (freezing) and `round3`
+(background boxes). Each collects its numbers in
+`work_dirs/soda_dinov3_roi_contrast/results.md`.
 
-## Wrapping a config
+### Use it on another detector
 
-A detector config becomes its pre-training variant by changing `model.type` and adding
-`model.embed_head`; the backbone, neck, head, data, schedule and optimizer stay:
+Change the model type and add an embedding head; everything else stays as it was:
 
 ```yaml
 _base_: ../soda_dinov3/convnext-t-dinov3_rtmdet-p2-6e-soda.yaml
 custom_imports: {imports: [mmrotate.roi_contrast], allow_failed_imports: false}
 model:
   type: RoIContrastDetector
-  det_loss_weight: 0.0        # 0: contrastive only; > 0: detector and embedding together
-  embed_head: {}              # every setting has a default; see _base_/ for all of them
+  det_loss_weight: 0.0        # 0: contrastive loss only; above 0: detector and contrastive loss
+  embed_head: {}              # every setting has a default, listed in _base_/
 val_evaluator: {_delete_: true, type: BoxRetrievalMetric}
 default_hooks: {checkpoint: {save_best: retrieval/top1, rule: greater}}
 ```
 
-Or without writing a config (`wrap_pretrain_config` does the above):
+Or without writing a config:
 
 ```bash
 python tools/roi_contrast/train.py configs/rotated_rtmdet/rotated_rtmdet_tiny-3x-dota.py \
     --embed-options loss.lambda_sup=0.5 out_channels=128
 ```
 
-The head reads the pyramid's channels and strides off the detector. `source` is `head_cls`
-(per-level or shared class towers), `head_reg` or `neck` (for heads without conv towers).
-A checkpoint keeps the detector's keys and adds `embed_head.*`, so it loads into the plain
-config through `load_from`, and a plain checkpoint loads into the wrapped one.
+Checkpoints load both ways between the plain and the wrapped detector through `load_from`.
 
-## Validation: top-1 and top-3 every epoch, and the best checkpoint
-
-A pre-training run has no detection metric to watch (the box branch is not trained). Its
-validation loop scores the embedding instead, at the config's `val_interval`, the way the
-SODA-A runs report `soda/mAP`:
-
-- In `predict`, `RoIContrastDetector` attaches the box vectors of the ground-truth boxes to
-  every sample (`gt_embeddings`; class-balanced, the same boxes every time). The validation
-  pipeline therefore has to load the annotations, as the SODA-A one does.
-- `BoxRetrievalMetric` gathers them over the split and scores them as the qgis_annotations
-  class picker uses box vectors: a class's prototype is the unit mean of its example
-  vectors, built from the other image folds, and a box is given the nearest prototypes.
-
-| Key | Meaning |
+| Option | What it does |
 |---|---|
-| `retrieval/top1`, `retrieval/top3` | the box's class is the nearest prototype / among the three nearest; macro over classes |
-| `retrieval/micro_top1`, `retrieval/micro_top3` | the same over boxes |
-| `retrieval/knn1`, `retrieval/map_r` | nearest neighbour and MAP@R over other images' boxes (`neighbours: false` skips them) |
-| `retrieval/top1_s8`, ... | one pair per further stride in `model.val_strides` |
-| `retrieval/top1_<class>` | with `classwise: true` |
+| `embed_head.source` | which features to train: `head_cls` (default), `head_reg` or `neck` |
+| `embed_head.loss.lambda_sup` | balance of the two loss terms (below), 0.5 |
+| `embed_head.sampling.background`, `embed_head.loss.background_weight` | background boxes as negatives; off by default |
+| `FreezeModulesHook` (`custom_hooks`) | freezes modules by name, optionally until an epoch |
 
-The checkpoint hook keeps the best epoch like for any metric:
+### Validation during training
 
-```yaml
-default_hooks:
-  checkpoint: {save_best: retrieval/top1, rule: greater}   # best_retrieval_top1_epoch_N.pth
-```
+Pre-training has no mAP to watch, so validation scores the box vectors instead:
 
-In a joint run both metrics are reported (`val_evaluator: [{type: SODAMetric}, {type:
-BoxRetrievalMetric}]`), and `save_best` can name either (`soda/mAP` or `retrieval/top1`).
-`tools/test.py` with a pre-training config reports the same values on the test split.
+| Metric | Meaning |
+|---|---|
+| `retrieval/top1`, `retrieval/top3` | the box's class is the closest class / among the three closest (average over classes) |
+| `retrieval/knn1` | the most similar box from another image has the same class |
+| `retrieval/map_r` | the box search score |
 
-## Runs
+`save_best: retrieval/top1` keeps the best epoch. When the detector trains too, both kinds of
+metric are reported and `save_best` can use either. One catch: during training these score the
+`embed` layer, not the detector features recommended above, so they do not pick the best epoch
+for box search.
 
-| Run | Config | What |
-|---|---|---|
-| B | `../soda_dinov3/convnext-t-dinov3_rtmdet-p2-6e-soda.yaml` | the baseline detector, 6 epochs (existing run) |
-| C | `convnext-t-dinov3_rtmdet-p2-12e-soda.yaml` | the baseline for 12 epochs: separates "pre-training" from "more epochs" |
-| P | `convnext-t-dinov3_rtmdet-p2-6e-soda_pretrain.yaml` | contrastive pre-training, 6 epochs |
-| F | `convnext-t-dinov3_rtmdet-p2-6e-soda_finetune.yaml` | the unchanged detector config started from P |
-| J | `convnext-t-dinov3_rtmdet-p2-6e-soda_joint.yaml` | detection + contrastive from P: one checkpoint for `/detect` and `/embed` |
-| H | `convnext-t-dinov3_rtmdet-p2-6e-soda_pretrain-holdout.yaml` | P with helicopter, large-vehicle and windmill held out of SupCon |
+## How the training works
 
-```bash
-tools/roi_contrast/run_experiments.sh all       # every step; finished ones are skipped
-tools/roi_contrast/run_experiments.sh pretrain  # or one of: finetune joint control holdout eval collect
-```
+1. Each image is seen twice, the second time rotated, flipped, zoomed or recoloured.
+2. Each labelled box is read off the feature map as one vector (rotated RoI align, then
+   pooling), the same way qgis_annotations reads it. It is also read once from a slightly
+   misplaced, resized or turned copy of the box (overlap of at least 0.7).
+3. Two losses act on the vectors, half each:
+   - **Supervised (SupCon):** boxes of the same class should be close, other classes far. Rare
+     classes count as much as common ones.
+   - **Self-supervised (InfoNCE):** the copies of one object should be closer to each other than
+     to any other object.
 
-All runs: seed 0, batch 8, bf16, frozen DINOv3 ConvNeXt-T, one RTX 3090.
+The backbone (DINOv3 ConvNeXt-T) stays frozen in every run. Pre-training trains the neck and
+the classification layers of the head; the box branch only trains with the detector. All runs:
+batch 8, seed 0, one RTX 3090.
 
-## Results
+**A trap for other code:** `mmcv.ops.RoIAlignRotated` silently returns wrong values for
+channels-last feature maps, which timm ConvNeXt produces. Call `.contiguous()` first. This
+package uses its own op on the GPU (`mmrotate/models/layers/rroi_align_triton/`), which is not
+affected.
 
-In short:
+## Code and tests
 
-- **Detection does not gain from the pre-training.** Fine-tuned (F) and joint (J) end at the
-  baseline's mAP; training the baseline twice as long (C) gains 2.3.
-- **The class towers do get better as box features.** Read at `head_cls` level 0, MAP@R goes
-  from 0.735 (B) to 0.826 (J) and the nearest-neighbour hit from 0.890 to 0.916, with the
-  detector at baseline mAP. J is the checkpoint to serve.
-- **The trained `embed` map is worse than the towers it is built from**, in every checkpoint
-  (MAP@R 0.22 to 0.33 against 0.78 to 0.83). Do not serve it as it is; the API keeps
-  `head_cls` level 0 as the default.
-
-One seed per run, and the retrieval sample is 3,155 boxes of 300 test images: differences of
-0.01 to 0.02 are not to be read.
-
-### Detection, SODA-A test split (AP x 100)
-
-| Run | mAP | AP50 | AP75 | AP_eS | AP_rS | AP_gS | AP_N |
-|---|---|---|---|---|---|---|---|
-| B: baseline, 6 epochs | 36.0 | 74.3 | 30.0 | 11.9 | 28.3 | 44.3 | 37.7 |
-| F: P, then the plain detector, 6 epochs | 36.1 | 74.3 | 29.8 | 11.9 | 28.0 | 44.4 | 38.0 |
-| J: P, then detection + contrastive, 6 epochs | 36.2 | 75.6 | 29.5 | 11.9 | 28.3 | 44.4 | 38.7 |
-| C: baseline, 12 epochs | 38.3 | 76.7 | 34.1 | 13.8 | 30.3 | 46.5 | 40.2 |
-
-| Run | airplane | container | helicopter | large-vehicle | ship | small-vehicle | storage-tank | swimming-pool | windmill |
-|---|---|---|---|---|---|---|---|---|---|
-| B | 50.9 | 40.2 | 18.9 | 26.9 | 46.8 | 33.2 | 44.9 | 38.9 | 23.5 |
-| F | 50.7 | 39.9 | 21.9 | 26.5 | 45.8 | 32.0 | 45.4 | 39.5 | 22.9 |
-| J | 49.4 | 39.6 | 21.2 | 27.2 | 47.5 | 33.6 | 45.1 | 39.3 | 22.9 |
-| C | 55.2 | 42.2 | 18.4 | 31.6 | 48.8 | 35.1 | 46.6 | 41.2 | 25.5 |
-
-F and J had 12 epochs of training in all (6 + 6), so C is their fair opponent, and it wins on
-every size bucket. The backbone is frozen and the pre-training only reaches the neck and the
-class towers; the regression towers start untrained in F and J. Helicopter, the rarest class,
-is the only one where F and J are ahead (about +3 AP), which is the direction the
-class-averaged loss was meant to help, but one class on one seed is not evidence.
-
-### Validation during training (`val_mini`, 18,701 boxes, the `embed` reading at stride 4)
-
-| Checkpoint | top-1 | top-3 | kNN-1 | MAP@R |
-|---|---|---|---|---|
-| B weights, untrained embedding head | 0.898 | 0.988 | | |
-| P epoch 1 | 0.890 | 0.987 | 0.915 | 0.363 |
-| P epoch 2 | 0.905 | 0.992 | 0.939 | 0.355 |
-| P epoch 3 | 0.914 | 0.995 | 0.922 | 0.316 |
-| P epoch 4 | 0.923 | 0.995 | 0.916 | 0.289 |
-| P epoch 5 (kept by `save_best`) | 0.926 | 0.996 | 0.918 | 0.274 |
-| P epoch 6 | 0.918 | 0.995 | 0.908 | 0.233 |
-| J epoch 6 (val mAP 0.373) | 0.936 | 0.996 | 0.901 | 0.206 |
-| H epoch 6 | 0.881 | 0.991 | 0.908 | |
-
-The metric and `save_best` work as intended. What they watch is the `embed` reading: its
-prototype accuracy rises a little over an untrained head, its nearest neighbour peaks at
-epoch 2, and its MAP@R falls every epoch. F and J were started from P's epoch 6 (the run
-script loads the last epoch).
-
-### Box retrieval, SODA-A test split
-
-`tools/roi_contrast/eval_box_retrieval.py`: 300 images, 3,155 ground-truth boxes, read the
-way qgis_annotations reads them (the API's grid as int8 unit cells, rotated RoI align 7 x 7,
-pooling, L2). Macro over classes; a query never sees boxes of its own image. Stride 8.
-*Loose* queries with the box redrawn loosely. The last column is the mean cosine between two
-boxes of one class / of different classes.
-
-| Run | Reading | Pooling | MAP@R | R-Prec | kNN-1 | proto top-1 | proto top-3 | loose kNN-1 | cos same / other |
-|---|---|---|---|---|---|---|---|---|---|
-| B | `head_cls` level 0 | mean | 0.735 | 0.775 | 0.860 | 0.934 | 0.994 | 0.891 | 0.86 / 0.45 |
-| B | `head_cls` level 0 | gem | 0.735 | 0.771 | 0.890 | 0.935 | 0.993 | 0.887 | 0.87 / 0.56 |
-| F | `head_cls` level 0 | mean | 0.755 | 0.790 | 0.924 | 0.946 | 0.993 | 0.922 | 0.86 / 0.46 |
-| F | `head_cls` level 0 | gem | 0.761 | 0.793 | 0.926 | 0.944 | 0.994 | 0.897 | 0.88 / 0.57 |
-| P | `head_cls` level 0 | mean | 0.775 | 0.798 | 0.853 | 0.928 | 0.994 | 0.846 | 0.82 / 0.06 |
-| P | `head_cls` level 0 | gem | 0.783 | 0.806 | 0.857 | 0.945 | 0.994 | 0.852 | 0.84 / 0.19 |
-| H | `head_cls` level 0 | mean | 0.784 | 0.811 | 0.864 | 0.925 | 0.995 | 0.863 | 0.82 / 0.08 |
-| H | `head_cls` level 0 | gem | 0.810 | 0.841 | 0.874 | 0.943 | 0.995 | 0.898 | 0.85 / 0.20 |
-| J | `head_cls` level 0 | mean | 0.818 | 0.857 | 0.884 | 0.950 | 0.996 | 0.907 | 0.85 / 0.20 |
-| J | `head_cls` level 0 | gem | 0.826 | 0.855 | 0.916 | 0.950 | 0.995 | 0.912 | 0.87 / 0.33 |
-| P | `embed` | mean | 0.260 | 0.375 | 0.820 | 0.868 | 0.941 | 0.825 | 0.58 / 0.51 |
-| P | `embed` | gem | 0.246 | 0.363 | 0.837 | 0.880 | 0.940 | 0.831 | 0.61 / 0.56 |
-| H | `embed` | mean | 0.334 | 0.441 | 0.823 | 0.852 | 0.938 | 0.818 | 0.51 / 0.44 |
-| H | `embed` | gem | 0.311 | 0.421 | 0.832 | 0.855 | 0.938 | 0.828 | 0.54 / 0.49 |
-| J | `embed` | mean | 0.230 | 0.361 | 0.821 | 0.879 | 0.997 | 0.818 | 0.64 / 0.61 |
-| J | `embed` | gem | 0.218 | 0.350 | 0.826 | 0.892 | 0.997 | 0.824 | 0.66 / 0.64 |
-
-`head_cls` level 0, stride 8, mean of B is what qgis_annotations reads from the current
-detector. Against it:
-
-- **J, `head_cls` level 0, GeM**: MAP@R +0.09, kNN-1 +0.06, prototype top-1 +0.02, and the
-  detector is unchanged (36.2 mAP). This is the useful outcome of the study.
-- **F** (no contrastive loss after the pre-training) keeps about a quarter of the MAP@R gain
-  and has the best nearest neighbour (0.926): the detection loss alone moves the towers back
-  towards the baseline's geometry (cosine between classes 0.46, as in B).
-- **P and H** were never trained to detect, and their towers already rank better than B's
-  (MAP@R 0.78 to 0.81), with a much lower cosine between classes (0.06 to 0.20 against 0.45).
-- **`embed`** is below B on every measure, and training it bought little: prototype top-1 on
-  `val_mini` went from 0.898 with an untrained head to 0.926 at best.
-
-### Why the `embed` map is worse (partly measured, partly speculation)
-
-Where the quality is lost, inside single checkpoints (stride 4, mean pooling):
-
-| Run | Reading | Dim | MAP@R | kNN-1 | proto top-1 | cos same | cos other | effective rank |
-|---|---|---|---|---|---|---|---|---|
-| B | `head_cls` level 0 | 128 | 0.732 | 0.894 | 0.935 | 0.87 | 0.45 | 41 |
-| B | `head_cls`, all four levels side by side | 512 | 0.568 | 0.853 | 0.913 | 0.68 | 0.40 | 163 |
-| B | `backbone`, all levels (frozen DINOv3) | 1440 | 0.321 | 0.759 | 0.780 | 0.75 | 0.72 | 834 |
-| P | `head_cls` level 0 | 128 | 0.785 | 0.855 | 0.930 | 0.81 | 0.07 | 30 |
-| P | `head_cls`, all four levels side by side | 512 | 0.500 | 0.848 | 0.875 | 0.48 | 0.26 | 170 |
-| P | `embed` (those four levels -> 1x1 conv -> BN -> ReLU) | 128 | 0.255 | 0.823 | 0.872 | 0.57 | 0.51 | 88 |
-| J | `head_cls` level 0 | 128 | 0.819 | 0.892 | 0.952 | 0.86 | 0.21 | 40 |
-| J | `head_cls`, all four levels side by side | 512 | 0.650 | 0.874 | 0.892 | 0.59 | 0.31 | 189 |
-| J | `embed` | 128 | 0.230 | 0.822 | 0.881 | 0.63 | 0.60 | 83 |
-
-Measured:
-
-1. **Putting the pyramid levels side by side costs 0.16 to 0.29 MAP@R**, and it does so in
-   the baseline too, where nothing was trained for it. Most SODA-A objects are 8 to 16 px, so
-   a cell of the stride-16 and stride-32 levels covers several objects and their surroundings:
-   three quarters of the concatenated vector describe the neighbourhood, not the box.
-2. **The trained projection loses about as much again.** After the 1x1 conv, BN and ReLU, the
-   cosine between boxes of different classes is 0.51 to 0.64, nearly that of boxes of one
-   class. In the level-0 tower of the same checkpoint, trained by the same loss, it is 0.07
-   (P) and 0.21 (J).
-   So the loss does shape cosine-compact features; they do not survive the last layer.
-3. **The joint detection loss is not the cause**: J's towers have the best MAP@R of all.
-
-Speculation about point 2 and the fall of MAP@R over the epochs (none of it tested):
-
-1. **The loss sees the projector output, the metric its input.** The MLP projector only needs
-   the class to be recoverable from the box vector, not arranged by cosine. Class means stay
-   apart, so the prototype scores hold; MAP@R needs every same-class box ranked above every
-   other box. With the level-0 tower further from the loss than the projection, it is odd
-   that the tower is the compact one; the two points below may be why.
-2. **A growing shared component.** The cells are non-negative, so every cosine is positive.
-   During training the cosine between classes rose from 0.44 to 0.56 (0.65 in J), GeM p from
-   3.0 to 3.4 (3.57 in J), and the effective rank fell slightly. A common direction squeezes
-   all cosines into a narrow band; the order deep in the list (R is in the thousands for
-   small-vehicle) turns to noise first, the first neighbour last. The projector's first layer
-   can subtract a common offset, so the loss does not punish it.
-3. **The SSL term can be solved with the surroundings.** Half of the loss asks to tell every
-   object from every other one. The coarse levels offer the scene, which separates objects of
-   different images at once, so the projection may learn to pass scene content. The metric
-   leaves the query's own image out of the gallery, where that content is of no use.
-4. **Per-scene positives.** Most SupCon positives of a box come from its own image (up to 12
-   per class and image), so "same class" may be learnt partly as "same class in this scene".
-5. **Large classes.** MAP@R is a macro mean with R equal to the class size; the fall may sit
-   in a few large classes. Per-class MAP@R is not reported yet.
-
-What would separate them: MAP@R of the projector output on the same boxes (1); MAP@R after
-subtracting the gallery mean (2); the cosine between boxes of one image against boxes of one
-class (3, 4); a run with `levels: [0]`, one with `lambda_sup: 1.0`, and one with a linear
-projector or the loss on the box vector itself; per-class MAP@R and precision at 10 / 50 (5).
-
-Until then: use `head_cls` level 0, and note that `BoxRetrievalMetric` scores the `embed`
-reading, so `save_best: retrieval/top1` picks the epoch for the reading that is not served.
-
-### Held-out classes
-
-H trained with helicopter, large-vehicle and windmill left out of SupCon (they still take
-part in the SSL term). In the test sample these are 4, 129 and 285 boxes: helicopter moves in
-steps of 0.25 and makes the macro mean over the three noisy, and windmill is at 1.00
-everywhere, so the large-vehicle column is the one to read. Stride 8, GeM; seen / held-out.
-
-| Run | Reading | MAP@R | kNN-1 | proto top-1 | kNN-1 large-vehicle |
-|---|---|---|---|---|---|
-| frozen backbone (no training; all levels, stride 4) | `backbone` | 0.353 / 0.292 | 0.837 / 0.636 | 0.848 / 0.660 | 0.41 |
-| B (labels of all classes) | `head_cls` level 0 | 0.819 / 0.567 | 0.953 / 0.763 | 0.940 / 0.926 | 0.54 |
-| P (labels of all classes) | `head_cls` level 0 | 0.927 / 0.494 | 0.967 / 0.636 | 0.960 / 0.915 | 0.66 |
-| **H (three classes held out)** | `head_cls` level 0 | 0.925 / 0.582 | 0.961 / 0.700 | 0.966 / 0.897 | 0.60 |
-| J (labels of all classes) | `head_cls` level 0 | 0.929 / 0.618 | 0.973 / 0.803 | 0.967 / 0.915 | 0.66 |
-| P | `embed` | 0.264 / 0.211 | 0.944 / 0.624 | 0.950 / 0.740 | 0.37 |
-| **H** | `embed` | 0.395 / 0.144 | 0.945 / 0.607 | 0.949 / 0.668 | 0.34 |
-
-- At `head_cls` level 0, H is level with P on the classes it never had labels for (prototype
-  top-1 0.897 against 0.915, large-vehicle kNN-1 0.60 against 0.66), and far above the frozen
-  backbone (0.660, 0.41). The towers do carry over to unseen classes.
-- At `embed`, H is at the frozen backbone's level on its held-out classes (prototype top-1
-  0.668 against 0.660): there the trained map adds nothing for a new class.
-- One class fold, about 420 boxes. This is an indication, not a benchmark.
-
-### Stride and pooling (MAP@R / kNN-1 / prototype top-1)
-
-`head_cls` level 0:
-
-| Run | Pooling | stride 4 | stride 8 | stride 16 |
-|---|---|---|---|---|
-| B | mean | 0.732 / 0.894 / 0.935 | 0.735 / 0.860 / 0.934 | 0.690 / 0.797 / 0.933 |
-| B | gem | 0.715 / 0.897 / 0.937 | 0.735 / 0.890 / 0.935 | 0.683 / 0.797 / 0.933 |
-| P | mean | 0.785 / 0.855 / 0.930 | 0.775 / 0.853 / 0.928 | 0.757 / 0.846 / 0.864 |
-| P | gem | 0.803 / 0.886 / 0.948 | 0.783 / 0.857 / 0.945 | 0.771 / 0.850 / 0.877 |
-| J | mean | 0.819 / 0.892 / 0.952 | 0.818 / 0.884 / 0.950 | 0.796 / 0.874 / 0.946 |
-| J | gem | 0.826 / 0.919 / 0.953 | 0.826 / 0.916 / 0.950 | 0.816 / 0.909 / 0.949 |
-
-`embed`:
-
-| Run | Pooling | stride 4 | stride 8 | stride 16 |
-|---|---|---|---|---|
-| P | mean | 0.255 / 0.823 / 0.872 | 0.260 / 0.820 / 0.868 | 0.264 / 0.815 / 0.863 |
-| P | gem | 0.240 / 0.838 / 0.884 | 0.246 / 0.837 / 0.880 | 0.254 / 0.827 / 0.871 |
-| J | mean | 0.230 / 0.822 / 0.881 | 0.230 / 0.821 / 0.879 | 0.223 / 0.820 / 0.868 |
-| J | gem | 0.217 / 0.828 / 0.896 | 0.218 / 0.826 / 0.892 | 0.214 / 0.827 / 0.880 |
-
-- **Stride 4 and stride 8 are level** (within 0.01 on J); stride 4 costs four times the cells.
-- **Stride 16 costs the baseline 0.06 to 0.10 kNN-1** and J only 0.01. J was trained with
-  boxes pooled at 4, 8 and 16; whether that or the contrastive loss itself is the reason was
-  not separated.
-- **GeM is at least as good as mean**, and better on the nearest neighbour (+0.03 on B and J
-  at stride 8). The towers' cells are not non-negative; GeM clamps the negatives, and the
-  numbers above include that. The exponent was 3.0 for B and the trained 3.57 for J.
-- The `embed` map is flat over strides, as trained, at its lower level.
-
-`work_dirs/soda_dinov3_roi_contrast/results.md` (`run_experiments.sh collect`) has every
-reading; `eval/<run>/box_retrieval.json` has per-class and per-size values.
-
-## Stride in the qgis_annotations UI
-
-"Stride" there is the similarity service's `out_stride`: source pixels per grid cell,
-chosen on *Setup -> AI services -> Tune* from what the service offers. Box vectors have no
-stride of their own: a box of `w` px spans `w / stride` cells of whatever grid the service
-was tuned to.
-
-What the measurements say for SODA-A-like imagery (objects of 8 to 16 px):
-
-1. **Source `head_cls`, level 0 only.** Not all levels (side by side they cost 0.16 MAP@R on
-   the baseline), and not this study's `embed`.
-2. **Stride 8.** A box is then 1 to 2 cells and the 7 x 7 bins interpolate at most four of
-   them, yet stride 4 measures no better: boxes under 16 px have a kNN-1 of 0.90 (B) and 0.93
-   (J) at stride 8. Avoid 16 with a plain detector.
-3. **Pooling GeM**, `gem_p` 3, with 7 bins and 2 samples.
-4. **Model J** if the box vectors matter: same detections as the baseline, better vectors.
-
-The plan had assumed the opposite on two points (that scale should come from all pyramid
-levels, and that stride 4 would be needed); the tables above do not support either.
-
-What the API does: a model with an embedding head lists the source `embed` in `/health`
-`offers.sources`, with `trained_out_strides`, `default_out_stride` and `box_pooling` (type,
-GeM `p`, 7 bins, 2 samples), and serves it on request only. Its default stays `head_cls`
-level 0.
-
-Suggested on the qgis_annotations side (nothing there was changed):
-
-- **Give box vectors their own service entry.** Register the same container twice. Tune one
-  to `head_cls`, level 0, stride 8 and point *Box vectors* at it; the brush keeps whatever
-  it is tuned to. `VectorSuggestConfig.service` is already its own choice, so this needs no
-  code.
-- **Show cells per box next to the stride**: the median short side of the project's boxes
-  divided by the stride (at the service's GSD). Here 1 to 2 cells was enough and under 1 cell
-  (stride 16) was not, for a plain detector; a warning under 1 cell fits that.
-- **Show metres per cell** (`stride x gsd_m`) on the Tune page.
-- **Offer the level choice prominently.** The largest measured effect in this study is level
-  0 against all levels, larger than any stride or pooling choice.
-- **Cost.** Halving the stride quadruples the cells. With `SIMILARITY_MAX_CELLS` = 65,536, a
-  stride-4 tile is at most 1024 px a side; stride 8 allows 2048 px.
-- A stride, level or pooling change is a new feature space and needs a recompute of the box
-  vectors; qgis_annotations already enforces that for the service settings.
-
-## Serving
-
-```bash
-python -m api --config configs/soda_dinov3_roi_contrast/convnext-t-dinov3_rtmdet-p2-6e-soda_joint.yaml \
-    --weights work_dirs/soda_dinov3_roi_contrast/convnext-t-dinov3_rtmdet-p2-6e-soda_joint/epoch_6.pth \
-    --gsd 0.5
-```
-
-This serves `/detect` and, for `/embed`, `head_cls` level 0 by default, as for any detector
-(`api/README.md`, *Similarity features*). The source `embed` is offered and served when asked
-for (`--sim-source embed`, or `features.source` in a request); the results above say not to.
-A pre-training checkpoint (P) has an untrained box branch, so its `/detect` returns nothing.
-
-## Rotated RoI align on Triton
-
-The box pooling uses `mmrotate/models/layers/rroi_align_triton/` where it can (CUDA), and
-`mmcv.ops.RoIAlignRotated` otherwise; both give the same bins. The Triton op was written
-from the CUDA kernel of [looput/Rotated_ROIAlign](https://github.com/looput/Rotated_ROIAlign)
-and needs no compiled extension; its gradient is deterministic. Its README has the
-conventions and timings.
-
-One reason it is the default: **`mmcv.ops.RoIAlignRotated` silently misreads channels-last
-memory.** A timm ConvNeXt hands channels-last maps down the whole model, and on this
-detector mmcv's op returned bins with a cosine of 0.42 to the right ones. The first
-experiments of this study trained on such scrambled box vectors and barely learned. Any
-code that feeds a ConvNeXt pyramid to an mmcv RoI op should call `.contiguous()` first;
-`RotatedRoIGeM` does for its mmcv path.
-
-## Tests
+- `mmrotate/roi_contrast/`: the package. No upstream file is changed.
+- `tools/roi_contrast/`: training, box search evaluation, the simple-classifier test
+  (`linear_probe.py`) and the run script.
 
 ```bash
 pytest tests/test_roi_contrast tests/test_models/test_layers/test_rroi_align_triton.py
 pytest tests/test_api/test_embed_source.py      # needs the API image (fastapi)
 ```
 
-## Not built
-
-Unfreezing the backbone (GUIDE.md's largest lever), SAR speckle tuning, full BCL, int8-aware
-training, a held-out-class benchmark with several class folds, and any change in the
-qgis_annotations repository.
+**Not tried:** contrastive and detection loss together from the start, training the backbone,
+pre-training without the misplaced box copies (they may be why box placement is poor when
+frozen), and other datasets.

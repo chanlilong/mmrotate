@@ -4,7 +4,8 @@
 Reads the run directories under ``work_root`` (as ``run_experiments.sh`` leaves them):
 detection metrics of the test split (``<run>/test/<ts>/<ts>.json``), the validation curves
 of ``BoxRetrievalMetric`` (``<run>/<ts>/vis_data/scalars.json``) and the box-retrieval
-reports (``eval/<tag>/box_retrieval.json``). Writes ``results.md`` and ``results.json``::
+reports (``eval/<tag>/box_retrieval.json``) and the box linear probes
+(``eval/<tag>/linear_probe.json``). Writes ``results.md`` and ``results.json``::
 
     python tools/roi_contrast/collect_results.py work_dirs/soda_dinov3_roi_contrast \\
         --baseline work_dirs/soda_dinov3/convnext-t-dinov3_rtmdet-p2-6e-soda
@@ -189,6 +190,30 @@ def retrieval_tables(reports: dict[str, dict]) -> list[str]:
     return lines
 
 
+PROBE = ('top1', 'bal_top1', 'seen_bal_top1', 'novel_bal_top1')
+
+
+def probe_table(probes: dict[str, dict]) -> list[str]:
+    """One row per checkpoint and reading of ``tools/roi_contrast/linear_probe.py``."""
+    lines = [
+        '### Box linear probe (logistic regression on frozen box vectors)',
+        '',
+        '`bal_top1`: class-balanced top-1. `seen` / `novel`: the classes outside / inside the '
+        'held-out set (labelled for every probe; only the hold-out run pre-trained without them).',
+        '',
+        '| checkpoint | reading | stride | pooling | dim | ' + ' | '.join(PROBE) + ' |',
+        '|---|---|---|---|---|' + '---|' * len(PROBE),
+    ]
+    for tag, report in probes.items():
+        for row in report['rows']:
+            cells = ' | '.join(fmt(row.get(c)) for c in PROBE)
+            lines.append(
+                f'| {tag} | {row["reading"]} | {row["stride"]} | {row["pooling"]} | '
+                f'{row["dim"]} | {cells} |'
+            )
+    return lines
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('work_root')
@@ -212,6 +237,10 @@ def main() -> None:
     for path in sorted(glob.glob(osp.join(args.work_root, 'eval', '*', 'box_retrieval.json'))):
         with open(path) as f:
             reports[osp.basename(osp.dirname(path))] = json.load(f)
+    probes: dict[str, dict] = {}
+    for path in sorted(glob.glob(osp.join(args.work_root, 'eval', '*', 'linear_probe.json'))):
+        with open(path) as f:
+            probes[osp.basename(osp.dirname(path))] = json.load(f)
 
     lines: list[str] = []
     if detection:
@@ -220,11 +249,22 @@ def main() -> None:
         lines += validation_tables(curves)
     if reports:
         lines += retrieval_tables(reports)
+    if probes:
+        lines += [''] + probe_table(probes)
     text = '\n'.join(lines) + '\n'
     with open(osp.join(args.work_root, 'results.md'), 'w') as f:
         f.write(text)
     with open(osp.join(args.work_root, 'results.json'), 'w') as f:
-        json.dump({'detection': detection, 'validation': curves, 'retrieval': reports}, f, indent=1)
+        json.dump(
+            {
+                'detection': detection,
+                'validation': curves,
+                'retrieval': reports,
+                'linear_probe': probes,
+            },
+            f,
+            indent=1,
+        )
     print(text)
 
 
