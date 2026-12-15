@@ -23,6 +23,12 @@ baseline's encoder frozen the same way. A linear probe on ground-truth boxes cla
 about as well as the baseline's. What fails is what detection needs beyond that: rejecting
 background and placing boxes.
 
+*Background negatives (round 3)* adds boxes that hold no object as negatives of both
+contrastive terms (PB). Frozen the same way, that encoder gives 15.4 mAP instead of 10.1, still far
+below 36.1. As box features it is the best pre-training so far. Its `embed` probe reaches
+class-balanced top-1 0.949, against 0.894 for P and 0.918 for F, and the classes do not
+collapse. Box placement is still poor: AP75 is 6.4, against 30.0.
+
 The code is the self-contained package `mmrotate/roi_contrast/`, loaded through
 `custom_imports`; no upstream file is touched. It wraps an existing detector config and is
 not tied to a dataset or a backbone.
@@ -57,7 +63,9 @@ image -> backbone (frozen here) -> neck -> class towers (one per level, strides 
   - `L_supcon`: same-class vectors are the positives, with class-averaged denominators (the
     useful part of BCL): SODA-A has 358k small vehicles and 1k helicopters. BCL's prototypes
     and logit compensation are left out on purpose (GUIDE.md).
-  - No background class. Boxes are sampled class-balanced per image.
+  - No background class. Boxes are sampled class-balanced per image. Background boxes can be
+    added as negatives only (`sampling.background`, `loss.background_weight`; see
+    *Background negatives (round 3)*). They are off by default.
   - A cross-batch memory of 8192 projector outputs joins after 1000 iterations.
 - **The second view is made on the GPU** inside the detector (a quarter turn, a mirror, a
   zoom of 0.8 to 1.25, brightness, contrast, gamma, blur, noise; speckle for SAR is an
@@ -279,6 +287,143 @@ that if detection is the goal:
 - no box jitter in the positives, or the box jitter kept only for the SSL term.
 
 For box vectors (qgis_annotations) the round 1 advice stands: J's `head_cls` level 0.
+Round 3 tests the first of the two changes.
+
+## Background negatives (round 3)
+
+Round 2 found that P's encoder classifies objects but cannot tell them from background, which
+it never saw. Round 3 shows it background, as negatives only, never as anchors or positives:
+
+- **Sampling** (`sampling.background`, `mmrotate/roi_contrast/boxes.py`): one background box
+  per object box read, at least 8 and at most 48 per image. Each holds no object (rotated
+  IoU < 0.3 with every labelled box).
+  - **Near misses (half):** an object's box moved 0.75 to 1.5 times its size in a random
+    direction, rescaled by up to 1.33x and turned by up to 30 degrees.
+  - **Anywhere (the other half):** the size of a random object, at a random place and
+    angle.
+
+  The near misses sit below the IoU-0.7 jittered positives with a gap between them, much as
+  in a detector's label assignment. SODA-A's `ignore` regions are painted over by
+  `tools/data/soda_a/soda2dota.py`, so a background box there sees a flat patch, not an
+  unlabelled object.
+- **Loss** (`loss.background_weight` w, default 1):
+  - **Instance InfoNCE:** every background box is one more negative, with weight w.
+  - **SupCon with class-averaged denominators:** the background is one more class in the
+    denominator, averaged over its boxes like the object classes. With w = 1 it has the say
+    of any one object class. A larger w would let a single mixed "class" outweigh the nine
+    real ones.
+- **Projector:** the background vectors pass through it in the same batch as the object
+  vectors, so its batch norm sees both.
+
+| Run | Config | What |
+|---|---|---|
+| PB | `..._pretrain-bg.yaml` | P plus background negatives, from scratch, 6 epochs |
+| JZB | `..._joint-frozen-bg.yaml` | JZ started from PB instead of P: frozen neck and towers, the contrastive loss with background |
+
+```bash
+tools/roi_contrast/run_experiments.sh round3   # PB, JZB, then eval, probe, collect
+```
+
+With the towers frozen, JZB's detection measures PB's encoder under the paper's protocol,
+just as JZ (= FZ) measures P's.
+
+### Round 3 results
+
+**Detection improves by half, from a very low base.** SODA-A test split (AP x 100):
+
+| Run | Encoder | mAP | AP50 | AP75 | AP_eS | AP_rS | AP_gS | AP_N |
+|---|---|---|---|---|---|---|---|---|
+| BZ | B's, frozen | 36.1 | 74.4 | 30.1 | 12.2 | 28.3 | 44.5 | 37.7 |
+| JZ | P's, frozen | 10.1 | 30.4 | 3.5 | 1.6 | 7.9 | 13.5 | 10.2 |
+| **JZB** | PB's, frozen | **15.4** | **44.2** | **6.4** | 2.9 | 12.8 | 20.3 | 15.0 |
+
+Per class (AP x 100):
+
+| Run | airplane | container | helicopter | large-vehicle | ship | small-vehicle | storage-tank | swimming-pool | windmill |
+|---|---|---|---|---|---|---|---|---|---|
+| JZ | 26.1 | 2.2 | 10.4 | 0.2 | 2.7 | 7.9 | 23.1 | 17.4 | 0.8 |
+| JZB | 30.0 | 8.7 | 11.0 | 0.9 | 14.0 | 13.5 | 31.2 | 21.0 | 8.6 |
+
+Validation mAP (`val_mini`) by epoch:
+
+| Run | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|
+| JZ | 4.4 | 6.4 | 8.7 | 9.8 | 10.3 | 10.7 |
+| JZB | 10.9 | 9.7 | 14.5 | 15.2 | 16.1 | 16.3 |
+
+- Background rejection is what improved: AP50 rose by 14 points. The largest gains are in
+  classes that blend into their surroundings: ship 2.7 to 14.0, windmill 0.8 to 8.6,
+  container 2.2 to 8.7.
+- Box placement barely moved: AP75 is 6.4, against BZ's 30.1. The jittered positives still
+  teach the towers to ignore small shifts. The near misses, at 0.75 or more of a box size
+  away, are too far off to teach the fine placement AP75 needs. Removing or shrinking the
+  jitter is the remaining lever from round 2.
+- Under the paper's protocol, the contrastive encoder is still far from the encoder that
+  detection training produces (15.4 against 36.1). A fine-tuned PB (an "FB" run) was not run:
+  round 1 suggests it would end near B.
+
+**As box features PB beats P, and every other run on the balanced probe.** Linear probe
+(stride 8, GeM; the same boxes as round 2):
+
+| Checkpoint | Reading | top-1 | bal top-1 | bal, rare classes |
+|---|---|---|---|---|
+| B | `head_cls` | 0.945 | 0.883 | 0.726 |
+| P | `head_cls` | 0.956 | 0.840 | 0.571 |
+| P | `embed` | 0.959 | 0.894 | 0.725 |
+| F | `head_cls` | 0.951 | 0.918 | 0.812 |
+| J | `embed` | 0.959 | 0.919 | 0.795 |
+| **PB** | `head_cls` | 0.959 | 0.895 | 0.735 |
+| **PB** | `embed` | 0.956 | **0.949** | **0.901** |
+| JZB | `embed` | 0.958 | 0.922 | 0.816 |
+
+Retrieval (MAP@R, test split; JZB's `head_cls` rows equal PB's, as the freeze requires):
+
+| Checkpoint | `head_cls` s8 GeM | `head_cls` s8 mean (qgis default) | `embed`, best setting | eff. rank, `head_cls` |
+|---|---|---|---|---|
+| P | 0.783 | 0.775 | 0.264 | 32.6 |
+| PB | **0.805** | 0.749 | 0.327 | 34.8 |
+| JZ | 0.783 | 0.775 | 0.305 | 32.5 |
+| JZB | 0.805 | 0.749 | **0.445** | 35.2 |
+
+Validation `top1` on `embed` (nearest class prototype on `val_mini`) peaks at 0.947 for PB,
+against 0.925 for P.
+
+- With GeM, PB is better on every measure, though its MAP@R lead (0.02) is at the noise level
+  noted under *Results*. The probe and detection gains are well above it.
+- With mean pooling (the qgis_annotations default for a plain detector), PB's MAP@R is
+  lower, 0.749 against 0.775. A loosely redrawn query box
+  finds its class prototype less often (0.874 against 0.925 at s8 GeM). Both fit the near
+  misses having made the vectors more sensitive to where the box sits.
+- `embed` is still far below `head_cls` in MAP@R, but its gap to the probe narrowed. JZB's
+  0.445 is the best `embed` map so far.
+
+**Did background make the classes collapse? No, but it adds a shared offset.** One concern
+was that the cheapest way to separate every object from background is a single shared
+"object" direction, which would make different classes look alike by cosine. The training
+logs show exactly that in the indexed `embed` vectors (before the projector):
+
+| Iteration | P same / other class | PB same / other class | PB to background |
+|---|---|---|---|
+| 1,000 | 0.66 / 0.45 | 0.73 / 0.58 | 0.52 |
+| 7,730 | 0.59 / 0.44 | 0.77 / 0.70 | 0.61 |
+| 15,500 (end) | 0.65 / 0.58 | 0.83 / 0.80 | 0.67 |
+
+By the end, PB's vectors of different classes have a cosine of 0.80, and background sits
+further away (0.67) than any other object. The classes are still apart, though. The probe,
+prototype top-1 and `embed` MAP@R all improved. The effective rank of `head_cls` rose
+slightly (32.6 to 34.8). That of `embed` fell (85 to 75), as one dominant shared direction
+would make it. The shared component shifts every cosine by about the same amount, so the
+ranking survives it. Two consequences:
+
+- **Raw similarity scores are compressed.** A fixed cosine threshold set for P (e.g. in a
+  similarity UI) would accept far more for PB. Centring or whitening the vectors
+  (`tools/similarity/suggest_api_hyperparameters.py`) removes the offset and should matter
+  more here than for P.
+- **Where it hurts is the SupCon term, not InfoNCE.** In InfoNCE every object must stay
+  apart from every other object, so a shared direction does not solve it. Using background
+  only in the instance term, or a lower weight for the SupCon term, are the variants to try
+  if the offset proves a problem. They are not implemented: one `background_weight` serves
+  both terms.
 
 ## Results
 
@@ -290,7 +435,7 @@ In short:
   from 0.735 (B) to 0.826 (J) and the nearest-neighbour hit from 0.890 to 0.916, with the
   detector at baseline mAP. J is the checkpoint to serve.
 - **The trained `embed` map is worse than the towers it is built from**, in every checkpoint
-  (MAP@R 0.22 to 0.33 against 0.78 to 0.83). Do not serve it as it is; the API keeps
+  (MAP@R 0.22 to 0.33 against 0.78 to 0.83; 0.45 at best, JZB in round 3). Do not serve it as it is; the API keeps
   `head_cls` level 0 as the default.
 
 One seed per run, and the retrieval sample is 3,155 boxes of 300 test images: differences of
@@ -574,6 +719,12 @@ pytest tests/test_api/test_embed_source.py      # needs the API image (fastapi)
 `tests/test_roi_contrast/test_roi_contrast_freeze.py` covers round 2: the frozen weights
 and batch-norm statistics do not move while the classifier and box branch do, unfreezing at
 an epoch, a resumed run past the switch, the checkpoint stripper and the linear probe.
+`test_roi_contrast_background.py` covers round 3:
+
+- both losses with background against written-out references, at several weights;
+- with background off, the old loss is unchanged;
+- background boxes hold no object, and near misses stay within 1.5 box sizes;
+- the model loss runs on CPU with background on.
 
 ## Not built
 
