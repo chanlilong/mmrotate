@@ -24,10 +24,9 @@ about as well as the baseline's. What fails is what detection needs beyond that:
 background and placing boxes.
 
 *Background negatives (round 3)* adds boxes that hold no object as negatives of both
-contrastive terms (PB). Frozen the same way, that encoder gives 15.4 mAP instead of 10.1, still far
-below 36.1. As box features it is the best pre-training so far. Its `embed` probe reaches
-class-balanced top-1 0.949, against 0.894 for P and 0.918 for F, and the classes do not
-collapse. Box placement is still poor: AP75 is 6.4, against 30.0.
+contrastive terms (PB). Frozen the same way, that encoder gives 15.4 mAP instead of 10.1,
+still far below 36.1 (AP75 6.4 against 30.1). On ground-truth boxes it classifies as well as
+P, not better. The classes do not collapse, but their `embed` vectors move closer together.
 
 The code is the self-contained package `mmrotate/roi_contrast/`, loaded through
 `custom_imports`; no upstream file is touched. It wraps an existing detector config and is
@@ -232,29 +231,29 @@ decimal, and the unfrozen half does not catch up with F.
 
 **The box linear probe shows that classification of objects is not what fails.** Logistic
 regression on frozen box vectors (`head_cls` level 0, stride 8, GeM; 24,955 train boxes,
-3,155 test boxes; `bal` is class-balanced top-1; the three "rare" classes are helicopter,
-large-vehicle and windmill):
+3,155 test boxes; `bal` is class-balanced top-1). **Read the last column:** the test sample
+holds 4 helicopters, so each of them moves the nine-class mean by 0.028, and the differences in
+that mean are mostly one or two helicopters:
 
-| Checkpoint | Reading | top-1 | bal top-1 | bal, rare classes |
-|---|---|---|---|---|
-| B | frozen DINOv3 backbone (all levels) | 0.920 | 0.848 | 0.683 |
-| B | `head_cls` | 0.945 | 0.883 | 0.726 |
-| P | `head_cls` | 0.956 | 0.840 | 0.571 |
-| P | `embed` | 0.959 | 0.894 | 0.725 |
-| H | `head_cls` | 0.951 | 0.886 | 0.717 |
-| H | `embed` | 0.957 | 0.916 | 0.798 |
-| F | `head_cls` | 0.951 | 0.918 | 0.812 |
-| J | `head_cls` | 0.961 | 0.900 | 0.740 |
-| J | `embed` | 0.959 | 0.919 | 0.795 |
-| LP-FT | `head_cls` | 0.952 | 0.881 | 0.702 |
-| LR | `head_cls` | 0.945 | 0.822 | 0.534 |
+| Checkpoint | Reading | top-1 | bal, 9 classes | helicopters right, of 4 | bal, 8 classes (no helicopter) |
+|---|---|---|---|---|---|
+| B | frozen DINOv3 backbone (all levels) | 0.920 | 0.848 | 2 | 0.892 |
+| B | `head_cls` | 0.945 | 0.883 | 2 | 0.930 |
+| P | `head_cls` | 0.956 | 0.840 | 0 | 0.945 |
+| P | `embed` | 0.959 | 0.894 | 2 | 0.943 |
+| H | `head_cls` | 0.951 | 0.886 | 2 | 0.935 |
+| H | `embed` | 0.957 | 0.916 | 3 | 0.937 |
+| F | `head_cls` | 0.951 | 0.918 | 3 | 0.939 |
+| J | `head_cls` | 0.961 | 0.900 | 2 | 0.950 |
+| J | `embed` | 0.959 | 0.919 | 3 | 0.940 |
+| LP-FT | `head_cls` | 0.952 | 0.881 | 2 | 0.928 |
+| LR | `head_cls` | 0.945 | 0.822 | 0 | 0.925 |
 
 FZ and JZ have P's towers and BZ has B's, so their probes equal those rows.
 
-- On ground-truth boxes, P's towers classify about as well as B's (top-1 0.956 against
-  0.945). Its `embed` map does better than B on the class-balanced score (0.894 against
-  0.883). That is the SupCon claim, and at box level it roughly holds. The same towers give
-  9.9 mAP as a detector.
+- On ground-truth boxes, P's towers classify at least as well as B's (top-1 0.956 against
+  0.945, eight-class balanced 0.945 against 0.930). That is the SupCon claim, and at box level
+  it roughly holds. The same towers give 9.9 mAP as a detector.
 - So what P lacks is what a detector needs beyond classifying a given box:
   - **rejecting background:** pre-training never showed it any;
   - **placing boxes:** AP75 is 3.5 against 30.0. The box branch reads a neck that the
@@ -262,15 +261,15 @@ FZ and JZ have P's towers and BZ has B's, so their probes equal those rows.
     (15 % shift, 20 % scale, 15 deg) are its positives, and the quality-focal classifier
     also needs features that tell a good box from a poor one.
 - **The `embed` map carries the class information that its cosine geometry hides.** Its
-  probe beats the towers under it in every checkpoint (0.894 against 0.840 for P, 0.919
-  against 0.900 for J), yet its MAP@R is 0.22 to 0.33. The probe standardises the features,
+  probe is about level with the towers under it (eight classes: 0.943 against 0.945 for P,
+  0.940 against 0.950 for J), yet its MAP@R is 0.22 to 0.33. An earlier version of this page
+  said it *beats* the towers; that was the helicopters. The probe standardises the features,
   removing a common offset, so this supports the "shared component" explanation under
   *Why the `embed` map is worse*. The next thing to try, before re-training, is to centre the
   cells or whiten them (the centring / PCA that
   `tools/similarity/suggest_api_hyperparameters.py` fits).
 - JZ re-trained the embedding head for 6 epochs on frozen towers. Its `embed` MAP@R is 0.274
   (P 0.246, J 0.218), so the poor map is not caused by the towers moving under the head in J.
-- The rare-class column is the noisiest one (about 420 boxes, three classes).
 
 **Check that the freeze was exact.** The frozen neck and tower tensors of FZ and BZ equal
 the loaded ones bit for bit; checked on the raw weights, which the checkpoint keeps in
@@ -351,56 +350,61 @@ Validation mAP (`val_mini`) by epoch:
 | JZ | 4.4 | 6.4 | 8.7 | 9.8 | 10.3 | 10.7 |
 | JZB | 10.9 | 9.7 | 14.5 | 15.2 | 16.1 | 16.3 |
 
-- Background rejection is what improved: AP50 rose by 14 points. The largest gains are in
-  classes that blend into their surroundings: ship 2.7 to 14.0, windmill 0.8 to 8.6,
-  container 2.2 to 8.7.
-- Box placement barely moved: AP75 is 6.4, against BZ's 30.1. The jittered positives still
-  teach the towers to ignore small shifts. The near misses, at 0.75 or more of a box size
-  away, are too far off to teach the fine placement AP75 needs. Removing or shrinking the
-  jitter is the remaining lever from round 2.
+- Every class gains. The largest gains are ship (2.7 to 14.0), storage-tank (23.1 to 31.2),
+  windmill (0.8 to 8.6) and container (2.2 to 8.7). Better background rejection is the likely
+  reason, since that is what the new negatives ask for, but false positives on background were
+  not counted separately.
+- AP75 nearly doubles but stays low: 6.4, against BZ's 30.1. A likely reason is that the
+  jittered positives still teach the towers to ignore small shifts, while the near misses, at
+  0.75 or more of a box size away, are too far off to teach fine placement. Removing or
+  shrinking the jitter would test that; it is the remaining lever from round 2.
 - Under the paper's protocol, the contrastive encoder is still far from the encoder that
-  detection training produces (15.4 against 36.1). A fine-tuned PB (an "FB" run) was not run:
-  round 1 suggests it would end near B.
+  detection training produces (15.4 against 36.1). PB was not fine-tuned without the
+  freeze, so whether background helps there is open.
 
-**As box features PB beats P, and every other run on the balanced probe.** Linear probe
-(stride 8, GeM; the same boxes as round 2):
+**On ground-truth boxes PB classifies as well as P, not better.** Linear probe (stride 8,
+GeM; the same boxes as round 2):
 
-| Checkpoint | Reading | top-1 | bal top-1 | bal, rare classes |
-|---|---|---|---|---|
-| B | `head_cls` | 0.945 | 0.883 | 0.726 |
-| P | `head_cls` | 0.956 | 0.840 | 0.571 |
-| P | `embed` | 0.959 | 0.894 | 0.725 |
-| F | `head_cls` | 0.951 | 0.918 | 0.812 |
-| J | `embed` | 0.959 | 0.919 | 0.795 |
-| **PB** | `head_cls` | 0.959 | 0.895 | 0.735 |
-| **PB** | `embed` | 0.956 | **0.949** | **0.901** |
-| JZB | `embed` | 0.958 | 0.922 | 0.816 |
+| Checkpoint | Reading | top-1 | bal, 9 classes | helicopters right, of 4 | bal, 8 classes (no helicopter) |
+|---|---|---|---|---|---|
+| P | `head_cls` | 0.956 | 0.840 | 0 | 0.945 |
+| PB | `head_cls` | 0.959 | 0.895 | 2 | 0.944 |
+| P | `embed` | 0.959 | 0.894 | 2 | 0.943 |
+| PB | `embed` | 0.956 | 0.949 | 4 | 0.943 |
+| JZ | `embed` | 0.959 | 0.895 | 2 | 0.945 |
+| JZB | `embed` | 0.958 | 0.922 | 3 | 0.944 |
 
-Retrieval (MAP@R, test split; JZB's `head_cls` rows equal PB's, as the freeze requires):
+PB's nine-class lead (0.949 against 0.894) is two helicopter boxes. Without that class the
+runs are level. An earlier version of this page called PB the best box features on the
+strength of that lead; the data do not support it.
 
-| Checkpoint | `head_cls` s8 GeM | `head_cls` s8 mean (qgis default) | `embed`, best setting | eff. rank, `head_cls` |
-|---|---|---|---|---|
-| P | 0.783 | 0.775 | 0.264 | 32.6 |
-| PB | **0.805** | 0.749 | 0.327 | 34.8 |
-| JZ | 0.783 | 0.775 | 0.305 | 32.5 |
-| JZB | 0.805 | 0.749 | **0.445** | 35.2 |
+Retrieval (MAP@R, test split; JZB's `head_cls` rows equal PB's, as the freeze requires).
+"Common" is the mean over the six classes other than helicopter, large-vehicle and windmill;
+"rare" is the mean over those three, so a third of it rests on the 4 helicopters:
 
-Validation `top1` on `embed` (nearest class prototype on `val_mini`) peaks at 0.947 for PB,
-against 0.925 for P.
+| Checkpoint | Reading | Pooling | all | common | rare |
+|---|---|---|---|---|---|
+| P | `head_cls`, stride 8 | gem | 0.783 | **0.927** | 0.494 |
+| PB | `head_cls`, stride 8 | gem | 0.805 | 0.902 | 0.612 |
+| P | `head_cls`, stride 8 | mean (qgis default) | 0.775 | **0.927** | 0.473 |
+| PB | `head_cls`, stride 8 | mean (qgis default) | 0.749 | 0.903 | 0.443 |
+| P | `embed`, stride 4 | mean | 0.255 | 0.273 | 0.219 |
+| PB | `embed`, stride 4 | mean | 0.326 | 0.320 | 0.338 |
+| JZ | `embed`, stride 4 | mean | 0.293 | 0.326 | 0.227 |
+| JZB | `embed`, stride 4 | mean | **0.445** | **0.413** | 0.511 |
 
-- With GeM, PB is better on every measure, though its MAP@R lead (0.02) is at the noise level
-  noted under *Results*. The probe and detection gains are well above it.
-- With mean pooling (the qgis_annotations default for a plain detector), PB's MAP@R is
-  lower, 0.749 against 0.775. A loosely redrawn query box
-  finds its class prototype less often (0.874 against 0.925 at s8 GeM). Both fit the near
-  misses having made the vectors more sensitive to where the box sits.
-- `embed` is still far below `head_cls` in MAP@R, but its gap to the probe narrowed. JZB's
-  0.445 is the best `embed` map so far.
+- **`head_cls`, the reading to serve, gets slightly worse on the common classes** (0.927 to
+  0.902). With GeM the nine-class mean still rises, because of the rare classes.
+- **`embed` ranks better with background**, on the common classes too: 0.273 to 0.320 in
+  pre-training and 0.326 to 0.413 in the frozen joint run. It remains far below `head_cls`.
+- Prototype top-1 of `embed` on `val_mini` peaks at 0.947 for PB, against 0.925 for P.
+- None of this changes which checkpoint to serve: J's `head_cls` level 0 (0.826 over all
+  classes, 0.929 over the common ones).
 
-**Did background make the classes collapse? No, but it adds a shared offset.** One concern
+**Did background make the classes collapse? No, but it crowds them.** One concern
 was that the cheapest way to separate every object from background is a single shared
 "object" direction, which would make different classes look alike by cosine. The training
-logs show exactly that in the indexed `embed` vectors (before the projector):
+logs fit that in the indexed `embed` vectors (before the projector):
 
 | Iteration | P same / other class | PB same / other class | PB to background |
 |---|---|---|---|
@@ -409,21 +413,19 @@ logs show exactly that in the indexed `embed` vectors (before the projector):
 | 15,500 (end) | 0.65 / 0.58 | 0.83 / 0.80 | 0.67 |
 
 By the end, PB's vectors of different classes have a cosine of 0.80, and background sits
-further away (0.67) than any other object. The classes are still apart, though. The probe,
-prototype top-1 and `embed` MAP@R all improved. The effective rank of `head_cls` rose
-slightly (32.6 to 34.8). That of `embed` fell (85 to 75), as one dominant shared direction
-would make it. The shared component shifts every cosine by about the same amount, so the
-ranking survives it. Two consequences:
+further away on average (0.67). The margin between same-class and other-class cosines also
+narrows: 0.03 against P's 0.08 in the last log window, and 0.033 against 0.049 on the test
+boxes (stride 8, GeM). The effective rank of `embed` falls (86 to 77 on the test boxes). So
+the crowding is real. It is not a collapse: the probe is level with P's, and `embed` MAP@R and
+prototype top-1 both improve. Two consequences:
 
 - **Raw similarity scores are compressed.** A fixed cosine threshold set for P (e.g. in a
-  similarity UI) would accept far more for PB. Centring or whitening the vectors
-  (`tools/similarity/suggest_api_hyperparameters.py`) removes the offset and should matter
-  more here than for P.
-- **Where it hurts is the SupCon term, not InfoNCE.** In InfoNCE every object must stay
-  apart from every other object, so a shared direction does not solve it. Using background
-  only in the instance term, or a lower weight for the SupCon term, are the variants to try
-  if the offset proves a problem. They are not implemented: one `background_weight` serves
-  both terms.
+  similarity UI) would accept far more for PB. Centring the vectors
+  (`tools/similarity/suggest_api_hyperparameters.py`) should remove a common offset.
+- **The SupCon term is the suspect, not InfoNCE** (reasoning, not a measurement). In InfoNCE
+  every object must stay apart from every other object, so a shared direction does not solve
+  it. Background only in the instance term, or a lower weight in the SupCon term, would test
+  this. Neither is implemented: one `background_weight` serves both terms.
 
 ## Results
 
@@ -435,11 +437,12 @@ In short:
   from 0.735 (B) to 0.826 (J) and the nearest-neighbour hit from 0.890 to 0.916, with the
   detector at baseline mAP. J is the checkpoint to serve.
 - **The trained `embed` map is worse than the towers it is built from**, in every checkpoint
-  (MAP@R 0.22 to 0.33 against 0.78 to 0.83; 0.45 at best, JZB in round 3). Do not serve it as it is; the API keeps
-  `head_cls` level 0 as the default.
+  (MAP@R 0.22 to 0.33 against 0.78 to 0.83; 0.45 at best, JZB in round 3). Do not serve it
+  as it is; the API keeps `head_cls` level 0 as the default.
 
 One seed per run, and the retrieval sample is 3,155 boxes of 300 test images: differences of
-0.01 to 0.02 are not to be read.
+0.01 to 0.02 are not to be read. The sample has only 4 helicopters, which carry a ninth of
+every macro mean: a difference in a nine-class mean should be checked on the other classes.
 
 ### Detection, SODA-A test split (AP x 100)
 
