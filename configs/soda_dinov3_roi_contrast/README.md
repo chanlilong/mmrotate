@@ -263,11 +263,9 @@ FZ and JZ have P's towers and BZ has B's, so their probes equal those rows.
 - **The `embed` map carries the class information that its cosine geometry hides.** Its
   probe is about level with the towers under it (eight classes: 0.943 against 0.945 for P,
   0.940 against 0.950 for J), yet its MAP@R is 0.22 to 0.33. An earlier version of this page
-  said it *beats* the towers; that was the helicopters. The probe standardises the features,
-  removing a common offset, so this supports the "shared component" explanation under
-  *Why the `embed` map is worse*. The next thing to try, before re-training, is to centre the
-  cells or whiten them (the centring / PCA that
-  `tools/similarity/suggest_api_hyperparameters.py` fits).
+  said it *beats* the towers; that was the helicopters. A common offset is not the main
+  reason for the poor ranking: subtracting the mean vector adds only 0.01 to 0.03 MAP@R (see
+  *Per-class MAP@R*). Whitening, which also rescales the directions, was not tried.
 - JZ re-trained the embedding head for 6 epochs on frozen towers. Its `embed` MAP@R is 0.274
   (P 0.246, J 0.218), so the poor map is not caused by the towers moving under the head in J.
 
@@ -394,7 +392,9 @@ Retrieval (MAP@R, test split; JZB's `head_cls` rows equal PB's, as the freeze re
 | JZB | `embed`, stride 4 | mean | **0.445** | **0.413** | 0.511 |
 
 - **`head_cls`, the reading to serve, gets slightly worse on the common classes** (0.927 to
-  0.902). With GeM the nine-class mean still rises, because of the rare classes.
+  0.902). With GeM the nine-class mean still rises, but only because of helicopter: over the
+  other eight classes it falls from 0.863 to 0.823 (see *Per-class MAP@R*). The loss is in
+  airplane (0.96 to 0.82) and windmill (1.00 to 0.87).
 - **`embed` ranks better with background**, on the common classes too: 0.273 to 0.320 in
   pre-training and 0.326 to 0.413 in the frozen joint run. It remains far below `head_cls`.
 - Prototype top-1 of `embed` on `val_mini` peaks at 0.947 for PB, against 0.925 for P.
@@ -420,8 +420,9 @@ the crowding is real. It is not a collapse: the probe is level with P's, and `em
 prototype top-1 both improve. Two consequences:
 
 - **Raw similarity scores are compressed.** A fixed cosine threshold set for P (e.g. in a
-  similarity UI) would accept far more for PB. Centring the vectors
-  (`tools/similarity/suggest_api_hyperparameters.py`) should remove a common offset.
+  similarity UI) would accept far more for PB. Centring the vectors does little for the
+  ranking: `embed` MAP@R goes from 0.286 to 0.308 for PB and from 0.251 to 0.267 for P (stride
+  8, GeM, eight classes).
 - **The SupCon term is the suspect, not InfoNCE** (reasoning, not a measurement). In InfoNCE
   every object must stay apart from every other object, so a shared direction does not solve
   it. Background only in the instance term, or a lower weight in the SupCon term, would test
@@ -435,7 +436,8 @@ In short:
   baseline's mAP; training the baseline twice as long (C) gains 2.3.
 - **The class towers do get better as box features.** Read at `head_cls` level 0, MAP@R goes
   from 0.735 (B) to 0.826 (J) and the nearest-neighbour hit from 0.890 to 0.916, with the
-  detector at baseline mAP. J is the checkpoint to serve.
+  detector at baseline mAP. Without the 4 helicopters the gain is the same size (0.780 to
+  0.864). J is the checkpoint to serve.
 - **The trained `embed` map is worse than the towers it is built from**, in every checkpoint
   (MAP@R 0.22 to 0.33 against 0.78 to 0.83; 0.45 at best, JZB in round 3). Do not serve it
   as it is; the API keeps `head_cls` level 0 as the default.
@@ -517,13 +519,38 @@ detector. Against it:
 
 - **J, `head_cls` level 0, GeM**: MAP@R +0.09, kNN-1 +0.06, prototype top-1 +0.02, and the
   detector is unchanged (36.2 mAP). This is the useful outcome of the study.
-- **F** (no contrastive loss after the pre-training) keeps about a quarter of the MAP@R gain
-  and has the best nearest neighbour (0.926): the detection loss alone moves the towers back
+- **F** (no contrastive loss after the pre-training) keeps none of the MAP@R gain once
+  helicopter is left out (0.763 against B's 0.765, GeM); its nine-class lead, and most of its
+  lead in nearest neighbour, are that class. The detection loss alone moves the towers back
   towards the baseline's geometry (cosine between classes 0.46, as in B).
 - **P and H** were never trained to detect, and their towers already rank better than B's
   (MAP@R 0.78 to 0.81), with a much lower cosine between classes (0.06 to 0.20 against 0.45).
 - **`embed`** is below B on every measure, and training it bought little: prototype top-1 on
   `val_mini` went from 0.898 with an untrained head to 0.926 at best.
+
+### Per-class MAP@R
+
+A re-evaluation of the same boxes, split by class (stride 8, GeM; from a one-off script, as
+`eval_box_retrieval.py` reports MAP@R only as class means). "Centred" subtracts the mean
+vector of all boxes before comparing.
+
+| Run | Reading | 9 classes | 8 classes (no helicopter) | 8 classes, centred | helicopter (4 boxes) | large-vehicle | container | airplane | windmill |
+|---|---|---|---|---|---|---|---|---|---|
+| B | `head_cls` | 0.735 | 0.765 | 0.771 | 0.50 | 0.22 | 0.58 | 0.92 | 0.98 |
+| F | `head_cls` | 0.761 | 0.763 | 0.772 | 0.75 | 0.20 | 0.58 | 0.92 | 0.96 |
+| P | `head_cls` | 0.783 | 0.863 | 0.858 | 0.14 | 0.34 | 0.78 | 0.96 | 1.00 |
+| J | `head_cls` | 0.826 | 0.864 | 0.862 | 0.51 | 0.34 | 0.75 | 0.97 | 1.00 |
+| PB | `head_cls` | 0.805 | 0.823 | 0.818 | 0.67 | 0.30 | 0.76 | 0.82 | 0.87 |
+| P | `embed` | 0.246 | 0.251 | 0.267 | 0.21 | 0.05 | 0.18 | 0.31 | 0.38 |
+| J | `embed` | 0.218 | 0.219 | 0.231 | 0.21 | 0.03 | 0.20 | 0.29 | 0.38 |
+| JZ | `embed` | 0.274 | 0.282 | 0.295 | 0.21 | 0.04 | 0.24 | 0.42 | 0.39 |
+| PB | `embed` | 0.301 | 0.286 | 0.308 | 0.42 | 0.07 | 0.25 | 0.28 | 0.42 |
+| JZB | `embed` | 0.416 | 0.385 | 0.412 | 0.67 | 0.09 | 0.34 | 0.40 | 0.68 |
+
+- **P and J are level** (0.863 and 0.864); J's nine-class lead over P is helicopter. Both are
+  well above B and F. So the gain comes from the contrastive loss, and it is lost when
+  training goes on without it.
+- **`embed` is poor in every class**, not only in the large ones.
 
 ### Why the `embed` map is worse (partly measured, partly speculation)
 
@@ -554,7 +581,8 @@ Measured:
    So the loss does shape cosine-compact features; they do not survive the last layer.
 3. **The joint detection loss is not the cause**: J's towers have the best MAP@R of all.
 
-Speculation about point 2 and the fall of MAP@R over the epochs (none of it tested):
+Speculation about point 2 and the fall of MAP@R over the epochs (2 and 5 were tested later;
+neither explains it):
 
 1. **The loss sees the projector output, the metric its input.** The MLP projector only needs
    the class to be recoverable from the box vector, not arranged by cosine. Class means stay
@@ -566,7 +594,8 @@ Speculation about point 2 and the fall of MAP@R over the epochs (none of it test
    3.0 to 3.4 (3.57 in J), and the effective rank fell slightly. A common direction squeezes
    all cosines into a narrow band; the order deep in the list (R is in the thousands for
    small-vehicle) turns to noise first, the first neighbour last. The projector's first layer
-   can subtract a common offset, so the loss does not punish it.
+   can subtract a common offset, so the loss does not punish it. *Tested:* subtracting the
+   mean vector adds only 0.01 to 0.03 MAP@R, so a common offset is at most a small part.
 3. **The SSL term can be solved with the surroundings.** Half of the loss asks to tell every
    object from every other one. The coarse levels offer the scene, which separates objects of
    different images at once, so the projection may learn to pass scene content. The metric
@@ -574,12 +603,11 @@ Speculation about point 2 and the fall of MAP@R over the epochs (none of it test
 4. **Per-scene positives.** Most SupCon positives of a box come from its own image (up to 12
    per class and image), so "same class" may be learnt partly as "same class in this scene".
 5. **Large classes.** MAP@R is a macro mean with R equal to the class size; the fall may sit
-   in a few large classes. Per-class MAP@R is not reported yet.
+   in a few large classes. *Tested at the last epoch:* `embed` is low in every class.
 
-What would separate them: MAP@R of the projector output on the same boxes (1); MAP@R after
-subtracting the gallery mean (2); the cosine between boxes of one image against boxes of one
+What would separate the rest: MAP@R of the projector output on the same boxes (1); the cosine between boxes of one image against boxes of one
 class (3, 4); a run with `levels: [0]`, one with `lambda_sup: 1.0`, and one with a linear
-projector or the loss on the box vector itself; per-class MAP@R and precision at 10 / 50 (5).
+projector or the loss on the box vector itself.
 
 Until then: use `head_cls` level 0, and note that `BoxRetrievalMetric` scores the `embed`
 reading, so `save_best: retrieval/top1` picks the epoch for the reading that is not served.
