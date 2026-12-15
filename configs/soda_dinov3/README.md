@@ -23,11 +23,19 @@ in `work_dirs/soda_dinov3/false_alarms.md` and `fppi_recall.png`.
 | ConvNeXt-T (2 seeds) | 36.0 | 74.0 | 30.3 | 11.8 | 28.0 | 44.1 | 38.0 | 33.0 | 26.0 | 37.9 |
 | ConvNeXt-T + DCFL | 37.2 | 74.3 | 32.1 | 12.1 | 29.0 | 46.0 | 41.4 | 28.6 | 32.8 | 40.5 |
 | CoMer, no injector | 37.0 | 75.5 | 31.5 | 11.9 | 28.4 | 44.1 | 40.2 | 34.0 | 32.1 | 38.8 |
-| **CoMer** | **38.4** | 77.3 | **33.3** | 13.4 | 29.7 | 47.7 | 41.7 | **36.4** | 31.7 | 39.0 |
-| CoMer + LoRA | 38.2 | **77.7** | 32.8 | **13.8** | **30.6** | 47.7 | 39.8 | 35.8 | **33.8** | 38.3 |
+| **CoMer** | **38.4** | 77.3 | 33.3 | 13.4 | 29.7 | 47.7 | 41.7 | 36.4 | 31.7 | 39.0 |
+| CoMer + LoRA | 38.2 | **77.7** | 32.8 | **13.8** | **30.6** | 47.7 | 39.8 | 35.8 | 33.8 | 38.3 |
 | CoMer + NWD-RKA | 35.6 | 73.9 | 29.2 | 12.3 | 26.7 | 44.1 | 39.6 | 30.9 | 25.2 | 36.4 |
-| **CoMer + NWD-DSL-RKA** | **38.4** | 77.6 | 32.9 | 13.3 | 29.9 | **47.9** | 40.5 | 36.3 | 33.2 | **39.6** |
+| **CoMer + NWD-DSL-RKA** | **38.4** | 77.6 | 32.9 | 13.3 | 29.9 | 47.9 | 40.5 | 36.3 | 33.2 | **39.6** |
 | CoMer + DCFL | 37.0 | 75.3 | 30.9 | 12.6 | 28.7 | 45.6 | **41.9** | 29.3 | 33.1 | 38.5 |
+| Fast CoMer | 38.1 | 77.0 | 32.9 | 12.8 | 29.0 | **48.0** | 40.6 | – | – | 39.1 |
+| Fast CoMer + RiO-DETRv2 (NMS-free) | 37.5 | 73.3 | **33.9** | 13.1 | 29.9 | 46.9 | 40.5 | 37.3 | **34.5** | 37.6 |
+| Fast CoMer + RiO-DETRv2, NMS 0.1 added | 37.9 | 75.4 | 33.5 | 13.1 | 30.0 | 47.8 | 41.6 | **37.7** | 33.0 | – |
+
+The last three rows use the faster CoMer recipe
+([`tov-exactvit`](../../mmrotate/models/backbones/comer_fast/COMER_FAST.md)), so the like-for-like baseline for
+RiO-DETRv2 is the Fast CoMer row (RTMDet with DSL). RiO-DETRv2 has no `nms_pre` cap. See
+[RiO-DETRv2](#rio-detrv2-a-query-based-detector-on-the-same-backbone).
 
 - **H1 (CoMer > ViTDet): yes, by a wide margin.** +20.9 mAP, and eS goes from 1.2 to 13.4. LoRA closes most of
   ViTDet's gap (33.7) but not all of it.
@@ -64,6 +72,27 @@ in `work_dirs/soda_dinov3/false_alarms.md` and `fppi_recall.png`.
 - **DCFL needs the torchvision DCN.** With the mmcv `modulated_deform_conv2d` (mmcv 2.2.0, torch 2.14, Blackwell)
   the head never trained: val mAP was 0 after 2 epochs, with a flat box loss. Single forward and backward passes of
   the two backends agree, so the unit tests don't catch it. `dcfl/layers.py` now defaults to torchvision.
+
+### RiO-DETRv2: a query-based detector on the same backbone
+
+[RiO-DETRv2](https://github.com/RicePasteM/RiO-DETRv2)-M predicts up to 1,000 boxes per patch from queries placed
+at the most confident locations. It is trained one-to-one, so it is meant to need no NMS.
+Config: `configs/rio_detr/vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda.yaml`, with the same data, 6 epochs,
+batch size and EMA as the runs above. The NMS rows apply rotated NMS at IoU 0.1, the RTMDet runs' setting, to the
+saved test predictions of the same checkpoint. One seed.
+
+- **It does not beat the dense detectors.** It is 0.6 mAP behind RTMDet on the same backbone recipe (37.5 vs 38.1),
+  and 0.2 behind with NMS (37.9), which is close to the seed noise.
+- **Boxes are tight, ranking is the weak point.** It has the best AP75 (33.9) and large-vehicle AP (34.5), but its
+  AP50 is 3.7 below the same-backbone RTMDet.
+- **It is not really NMS-free after 6 epochs.** At its best-F1 threshold, 35% of its false positives are second boxes
+  on an object it already found. NMS removes them: AP50 +2.0, and 40% fewer false positives at 70% recall (3.00 → 1.80
+  per patch). It costs 0.5 AP75 and 1.5 large-vehicle AP.
+- **The small-vehicle lead is mostly a test-setting effect.** CoMer's 36.4 rises to 37.8 with dense-safe settings
+  ([below](#re-test-with-dense-safe-test-settings)), level with RiO-DETRv2 + NMS (37.7). The large-vehicle lead
+  (34.5, against 33.8 for CoMer + LoRA) is small and only holds without NMS.
+- **Training length:** val_mini mAP per epoch was 19.6 / 28.6 / 34.0 / 35.9 / 37.1 / 37.6. Its authors train for
+  72–160 epochs, so it may gain more from a longer schedule than RTMDet does; not tested.
 
 ### Why the NWD assigners don't beat DSL
 
@@ -144,17 +173,26 @@ patch, over all 30,974 test patches, 16,310 of them without objects.
 | ConvNeXt-T | 83.1 | 57.1 | 1.24 | 2.76 | 12.0 | 80.6 / 70.3 | 72 |
 | ConvNeXt-T + DCFL | 74.2 | 55.0 | 1.64 | 5.89 | – | 80.7 / 64.2 | 76 |
 | CoMer | 86.2 | **66.2** | **0.59** | 1.40 | 4.54 | **84.8** / 74.7 | 76 |
-| CoMer + LoRA | 86.5 | 66.1 | 0.62 | **1.38** | **4.05** | 84.4 / **75.6** | 76 |
-| CoMer + NWD-DSL-RKA | **86.6** | 65.7 | 0.64 | 1.41 | 4.24 | 84.2 / 75.4 | 78 |
+| CoMer + LoRA | 86.5 | 66.1 | 0.62 | **1.38** | **4.05** | 84.4 / 75.6 | 76 |
+| CoMer + NWD-DSL-RKA | 86.6 | 65.7 | 0.64 | 1.41 | 4.24 | 84.2 / 75.4 | 78 |
 | CoMer + NWD-RKA | 78.8 | 60.5 | 0.95 | 2.88 | – | 83.1 / 68.2 | 70 |
 | CoMer + DCFL | 75.3 | 58.8 | 1.13 | 4.06 | – | 83.3 / 65.9 | 78 |
 | ViTDet + LoRA | 79.4 | 59.6 | 1.03 | 2.67 | – | 83.1 / 68.9 | 63 |
+| Fast CoMer | – | – | – | 1.50 | – | – | – |
+| Fast CoMer + RiO-DETRv2 (NMS-free) | **91.1** | 55.7 | 1.39 | 3.00 | 7.50 | 77.6 / 71.9 | 52 (+ 35 duplicates) |
+| Fast CoMer + RiO-DETRv2, NMS 0.1 added | 87.0 | 61.6 | 0.90 | 1.80 | 4.28 | 80.9 / **76.5** | 84 |
+
+Max recall counts detections with score ≥ 0.05 in every row. Only FPPI at 70% recall was recorded for the Fast
+CoMer run.
 
 - **CoMer, CoMer + LoRA and NWD-DSL-RKA are the cleanest.** At 70% recall they make about 1.4 false positives per
   patch, about half ConvNeXt-T's.
-- **Most false alarms are background:** 70–78% are detections with IoU < 0.1 to every object. Localisation errors
-  (same class, IoU 0.1–0.5) are 11–16%, and class confusion 7–15% (worst for ConvNeXt-T and NWD-RKA). There are no
-  duplicates, because NMS at IoU 0.1 removes them.
+- **RiO-DETRv2 makes more false alarms than the DSL runs on CoMer at 60–70% recall:** 3.00 per patch at 70% recall
+  without NMS and 1.80 with it, against 1.38–1.50. At 80% recall, with NMS, it catches up (4.28 against 4.05–4.54).
+  On patches without objects it makes 0.59 (NMS-free) or 0.93 (with NMS) false positives at its best-F1 threshold.
+- **Most false alarms of the RTMDet runs are background:** 70–78% are detections with IoU < 0.1 to every
+  object. Localisation errors (same class, IoU 0.1–0.5) are 11–16%, and class confusion 7–15% (worst for ConvNeXt-T
+  and NWD-RKA). There are no duplicates, because NMS at IoU 0.1 removes them.
 - **ViTDet's false alarms are mostly localisation errors** (63%, or 26% with LoRA). Its boxes are found but badly
   placed.
 - **NWD-RKA:** large-vehicle precision drops to 37.5% (7,042 FP), against 55–64% for the other CoMer runs.
@@ -169,12 +207,17 @@ patch, over all 30,974 test patches, 16,310 of them without objects.
 
 Recall over all detections (score ≥ 0.05), by number of objects in the test patch:
 
-| objects / patch | patches | CoMer | NWD-DSL-RKA | CoMer + DCFL | ConvNeXt-T + DCFL | DCFL detections / patch |
-|---|---|---|---|---|---|---|
-| 1–49 | 12,422 | 89.2 | 89.6 | 89.5 | 90.3 | 51 |
-| 50–199 | 1,670 | 87.4 | 87.6 | 86.3 | 86.4 | 207 |
-| 200–499 | 455 | 85.9 | 86.3 | 71.8 | 71.6 | 304 |
-| ≥ 500 | 117 | 80.9 | 81.8 | **44.6** | **37.6** | 460 (CoMer: 781) |
+| objects / patch | patches | CoMer | NWD-DSL-RKA | CoMer + DCFL | ConvNeXt-T + DCFL | RiO-DETRv2 | RiO-DETRv2 + NMS | DCFL detections / patch |
+|---|---|---|---|---|---|---|---|---|
+| 1–49 | 12,422 | 89.2 | 89.6 | 89.5 | 90.3 | 94.1 | 89.4 | 51 |
+| 50–199 | 1,670 | 87.4 | 87.6 | 86.3 | 86.4 | 93.9 | 88.3 | 207 |
+| 200–499 | 455 | 85.9 | 86.3 | 71.8 | 71.6 | 92.0 | 88.0 | 304 |
+| ≥ 500 | 117 | 80.9 | 81.8 | **44.6** | **37.6** | 81.5 | 80.4 | 460 (CoMer: 781) |
+
+RiO-DETRv2 (on Fast CoMer) finds the most objects in all but the densest patches, but outputs far more boxes to do it:
+262 per patch in the 1–49 bucket and 826 in the 50–199 bucket. With NMS its recall is within about
+2 points of the DSL runs in every bucket. At ≥ 500 objects, without NMS, it always outputs all 1,000 boxes, for about
+820 objects per patch.
 
 Up to about 200 objects per patch, DCFL matches the baselines. In car parks it outputs about 460 boxes for about
 820 objects. Since small vehicles are 63% of the objects, this one failure explains DCFL's small-vehicle AP and its
@@ -426,6 +469,7 @@ Everything except the feature extractor:
 | `vits-dinov3-comer_rtmdet-p2-nwd-dsl-rka-6e-soda.yaml` | as CoMer | as CoMer, with the `RankingDynamicSoftLabelAssigner` (rotated-IoU DSL plus 3 NWD-ranked extra candidates per GT, C = 16.6) |
 | `vits-dinov3-comer_rtmdet-p2-dcfl-6e-soda.yaml` | as CoMer | as CoMer, with DCFL: `RotatedRTMDetSepBNDCFLHead` (dilated conv + DCNv2 tower, DCN-shifted priors) and `C2FAssigner` (GJSD top-16, quality top-12, DGMM constraint; see `configs/dcfl/`) |
 | `convnext-t-dinov3_rtmdet-p2-dcfl-6e-soda.yaml` | as ConvNeXt-T | as ConvNeXt-T, with the same DCFL head and assigner as the CoMer DCFL run: DCFL on the CNN reference |
+| `../rio_detr/vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda.yaml` | DINOv3 ViT-S/16 (21.6M) | Fast CoMer (`tov-exactvit`), CSPNeXt-PAFPN at 256 channels, and the RiO-DETRv2-M head (`RotatedRiODETRHead`, 3 decoder layers, 1,000 queries) instead of RTMDet |
 
 C is the mean √(wh) of the SODA-A train boxes, from `tools/analysis_tools/nwd_constant.py`.
 
