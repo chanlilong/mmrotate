@@ -13,7 +13,7 @@
 #   tools/roi_contrast/run_experiments.sh collect   # results.md from the above
 #   tools/roi_contrast/run_experiments.sh all       # round 1, in that order
 #
-# Round 2, the frozen-encoder protocol of SupCon (README, "Frozen encoder"):
+# Round 2, the frozen-encoder protocol of SupCon (codes: RESULTS.md, "The runs"):
 #   tools/roi_contrast/run_experiments.sh frozen           # FZ: P, neck + class towers frozen
 #   tools/roi_contrast/run_experiments.sh baseline-frozen  # BZ: the same on B's encoder
 #   tools/roi_contrast/run_experiments.sh lpft             # LP-FT: frozen 3 epochs, then all
@@ -22,7 +22,7 @@
 #   tools/roi_contrast/run_experiments.sh probe            # box linear probe of every checkpoint
 #   tools/roi_contrast/run_experiments.sh round2           # the above, then eval and collect
 #
-# Round 3, background boxes as negatives (README, "Background negatives"):
+# Round 3, background boxes as negatives (codes: RESULTS.md, "The runs"):
 #   tools/roi_contrast/run_experiments.sh pretrain-bg      # PB: P with background negatives
 #   tools/roi_contrast/run_experiments.sh joint-frozen-bg  # JZB: JZ started from PB
 #   tools/roi_contrast/run_experiments.sh round3           # the two, then eval, probe, collect
