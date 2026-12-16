@@ -14,26 +14,14 @@ from mmengine.model import BaseModule
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
-from mmrotate.models.layers.deform_conv_triton import deform_conv2d_triton
+from mmrotate.models.layers.deform_conv_triton import shared_deform_conv2d_triton
 from mmrotate.models.layers.rroi_align_triton import triton_available
+from mmrotate.models.layers.scale_merge_triton import merge_scales
 from mmrotate.registry import MODELS
 
 from ..dcfl.layers import DCFLSharedOffsetDeformConv
 
 NEIGHBOURS = ('finer', 'centre', 'coarser')
-
-
-class SharedOffsetDeformConv(DCFLSharedOffsetDeformConv):
-    """3x3 DCNv2 with given offsets and masks: Triton on CUDA, torchvision elsewhere.
-
-    Both give the same result. On the stride-4 map Triton takes about a fifth of the time.
-    """
-
-    def forward(self, x: Tensor, offset: Tensor, mask: Tensor) -> Tensor:
-        """DCNv2 of ``x`` with external offsets and masks."""
-        if triton_available(x.device):
-            return deform_conv2d_triton(x, offset, mask, self.weight)
-        return super().forward(x, offset, mask)
 
 
 class ScaleAttention(nn.Module):
@@ -46,8 +34,11 @@ class ScaleAttention(nn.Module):
 
     def forward(self, scales: Tensor) -> Tensor:
         """``[S, B, C, H, W]`` -> weights ``[S, B, 1, 1, 1]``."""
-        squeezed = scales.mean(dim=(-2, -1))
-        return self.fc2(F.relu(self.fc1(squeezed))).sigmoid()[..., None, None]
+        return self.weigh(scales.mean(dim=(-2, -1)))[..., None, None]
+
+    def weigh(self, squeezed: Tensor) -> Tensor:
+        """Means over the pixels ``[S, B, C]`` -> weights ``[S, B, 1]``."""
+        return self.fc2(F.relu(self.fc1(squeezed))).sigmoid()
 
 
 class DynamicEncoderLayer(nn.Module):
@@ -58,7 +49,7 @@ class DynamicEncoderLayer(nn.Module):
         # Offsets and DCNv2 masks, learned from the level itself and used for its neighbours.
         self.offset = nn.Conv2d(channels, 3 * 3 * 3, 3, padding=1)
         self.convs = nn.ModuleDict(
-            {name: SharedOffsetDeformConv(channels, channels, 3) for name in NEIGHBOURS}
+            {name: DCFLSharedOffsetDeformConv(channels, channels, 3) for name in NEIGHBOURS}
         )
         # NOT IN PAPER: normalisation after the convolutions, as in DyHead. GroupNorm does
         # not depend on the batch size.
@@ -82,12 +73,45 @@ class DynamicEncoderLayer(nn.Module):
                 inputs['finer'] = self._resize(features[i - 1], size)
             if i < len(features) - 1:
                 inputs['coarser'] = self._resize(features[i + 1], size)
-            scales = torch.stack(
-                [self.norms[name](self.convs[name](x, offset, mask)) for name, x in inputs.items()]
-            )
-            # Eq. 5 and 7: weigh the scales while they are still separate, then sum.
-            outputs.append(self.dyrelu((self.scale_attn(scales) * scales).sum(dim=0)))
+            run = self._fused if triton_available(centre.device) else self._reference
+            outputs.append(run(inputs, offset, mask))
         return outputs
+
+    def _reference(self, inputs: dict[str, Tensor], offset: Tensor, mask: Tensor) -> Tensor:
+        """Convolve, normalise and weigh every scale, then sum and activate."""
+        scales = torch.stack(
+            [self.norms[name](self.convs[name](x, offset, mask)) for name, x in inputs.items()]
+        )
+        # Eq. 5 and 7: weigh the scales while they are still separate, then sum.
+        return self.dyrelu((self.scale_attn(scales) * scales).sum(dim=0))
+
+    def _fused(self, inputs: dict[str, Tensor], offset: Tensor, mask: Tensor) -> Tensor:
+        """The same with two Triton operations, one for the convolutions and one for the rest."""
+        weights = [self.convs[name].weight for name in inputs]
+        scales = shared_deform_conv2d_triton(list(inputs.values()), offset, mask, weights)
+        norms = [self.norms[name] for name in inputs]
+        return merge_scales(scales, lambda moments: self._coefficients(moments, norms))
+
+    def _coefficients(self, moments: Tensor, norms: list[nn.GroupNorm]) -> Tensor:
+        """What :func:`merge_scales` multiplies and adds, from the means of ``x``, ``x ** 2``."""
+        B, N, _, C = moments.shape
+        mean, square = moments.unbind(2)  # [B, N, C]
+        # GroupNorm as `slope * x + shift`.
+        groups = (B, N, norms[0].num_groups, -1)
+        centre = mean.view(groups).mean(-1, keepdim=True)
+        var = square.view(groups).mean(-1, keepdim=True) - centre.square()
+        std = (var.clamp(min=0) + norms[0].eps).sqrt()
+        gamma = torch.stack([n.weight for n in norms])
+        slope = (gamma.view(1, *groups[1:]) / std).view(B, N, C)
+        shift = torch.stack([n.bias for n in norms]) - (slope.view(groups) * centre).view(B, N, C)
+        # Eq. 5 and 7: the weight of every scale, from the mean of its normalised map.
+        weight = self.scale_attn.weigh(mean * slope + shift)
+        slope, shift = slope * weight, (shift * weight).sum(1)
+        # DyReLU's lines, from the mean of the weighted sum.
+        mean = (mean * slope).sum(1) + shift
+        lines = self.dyrelu.conv2(self.dyrelu.conv1(mean[..., None, None])) - 0.5
+        a1, b1, a2, b2 = lines.view(B, 4, C).unbind(1)
+        return torch.cat([slope, torch.stack([shift, a1 * 2 + 1, b1, a2 * 2, b2], 1)], 1)
 
     @staticmethod
     def _resize(x: Tensor, size: torch.Size) -> Tensor:

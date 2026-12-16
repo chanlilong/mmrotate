@@ -16,9 +16,14 @@ from mmengine.model import bias_init_with_prob
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
+from mmrotate.models.layers.dynamic_conv_triton import dynamic_conv_triton
+from mmrotate.models.layers.dynamic_conv_triton.function import supports_channels
+from mmrotate.models.layers.rroi_align_triton import triton_available
 from mmrotate.models.task_modules.coders import DeltaXYWHTRBBoxCoder
 
 from .roi_pool import MultiLevelRotatedRoIPool
+
+CONV_BACKENDS = ('auto', 'triton', 'torch')
 
 
 def normalise_boxes(boxes: Tensor, image_sizes: Tensor) -> Tensor:
@@ -31,11 +36,26 @@ def normalise_boxes(boxes: Tensor, image_sizes: Tensor) -> Tensor:
 
 
 class DynamicConv(nn.Module):
-    """Cross-attention between queries and regions (Eq. 10-11): one 1x1 filter per query."""
+    """Cross-attention between queries and regions (Eq. 10-11): one 1x1 filter per query.
 
-    def __init__(self, channels: int, roi_size: int) -> None:
+    Args:
+        channels (int): Query and feature channels.
+        roi_size (int): RoI bins per side.
+        backend (str): ``'triton'`` (CUDA, channels a power of two), ``'torch'`` or ``'auto'``
+            (Triton on GPUs with native bf16, where it is faster). Both give the same result.
+        keep_filters (bool): Triton only: keep the filters for the backward instead of making
+            them again. Defaults to True.
+    """
+
+    def __init__(
+        self, channels: int, roi_size: int, backend: str = 'auto', keep_filters: bool = True
+    ) -> None:
         super().__init__()
+        if backend not in CONV_BACKENDS:
+            raise ValueError(f'backend must be one of {CONV_BACKENDS}, got {backend!r}')
         self.channels = channels
+        self.backend = backend
+        self.keep_filters = keep_filters
         self.fc_kernel = nn.Linear(channels, channels * channels)
         # NOT IN PAPER: flatten and project the bins, which keeps their position (Sparse R-CNN).
         self.norm = nn.LayerNorm(channels)
@@ -43,8 +63,19 @@ class DynamicConv(nn.Module):
 
     def forward(self, bins: Tensor, query: Tensor) -> Tensor:
         """``[B * Q, R * R, C]`` bins and ``[B, Q, C]`` queries -> ``[B, Q, C]``."""
-        kernel = self.fc_kernel(query).view(-1, self.channels, self.channels)
-        x = F.relu(self.norm(torch.bmm(bins, kernel)))
+        if self.backend == 'triton' or (
+            self.backend == 'auto'
+            and triton_available(bins.device)
+            and supports_channels(self.channels)
+            and torch.cuda.is_bf16_supported(including_emulation=False)
+        ):
+            x = dynamic_conv_triton(
+                bins, query.flatten(0, 1), self.fc_kernel.weight, self.fc_kernel.bias,
+                self.norm.weight, self.norm.bias, self.norm.eps, keep_filters=self.keep_filters,
+            )  # fmt: skip
+        else:
+            kernel = self.fc_kernel(query).view(-1, self.channels, self.channels)
+            x = F.relu(self.norm(torch.bmm(bins, kernel)))
         return self.out(x.flatten(1)).view_as(query)
 
 
@@ -59,6 +90,8 @@ class DynamicDecoderStage(nn.Module):
         num_heads: int = 4,
         feedforward_channels: int = 2048,
         dropout: float = 0.1,
+        conv_backend: str = 'auto',
+        keep_filters: bool = True,
     ) -> None:
         super().__init__()
         self.roi_pool = roi_pool
@@ -67,7 +100,7 @@ class DynamicDecoderStage(nn.Module):
         self.self_attn = nn.MultiheadAttention(
             channels, num_heads, dropout=dropout, batch_first=True
         )
-        self.cross_attn = DynamicConv(channels, roi_pool.roi_size)
+        self.cross_attn = DynamicConv(channels, roi_pool.roi_size, conv_backend, keep_filters)
         self.ffn = nn.Sequential(
             nn.Linear(channels, feedforward_channels),
             nn.ReLU(inplace=True),
@@ -124,7 +157,8 @@ class DynamicDecoder(nn.Module):
         roi_size (int): RoI bins per side. Defaults to 7.
         roi_backend (str): See :class:`MultiLevelRotatedRoIPool`.
         with_cp (bool): Checkpoint every stage (less memory, slower). Defaults to False.
-        **stage_kwargs: ``num_heads``, ``feedforward_channels``, ``dropout``.
+        **stage_kwargs: ``num_heads``, ``feedforward_channels``, ``dropout``, ``conv_backend``,
+            ``keep_filters`` (see :class:`DynamicConv`; defaults to ``with_cp``).
     """
 
     def __init__(
@@ -137,12 +171,14 @@ class DynamicDecoder(nn.Module):
         roi_size: int = 7,
         roi_backend: str = 'auto',
         with_cp: bool = False,
-        **stage_kwargs: int | float,
+        **stage_kwargs: int | float | str,
     ) -> None:
         super().__init__()
         self.with_cp = with_cp
         self.query_embed = nn.Embedding(num_queries, channels)
         pool = MultiLevelRotatedRoIPool(strides, roi_size=roi_size, backend=roi_backend)
+        # Kept filters only live for one stage at a time when the stages are checkpointed.
+        stage_kwargs.setdefault('keep_filters', with_cp)
         self.stages = nn.ModuleList(
             [
                 DynamicDecoderStage(channels, num_classes, pool, **stage_kwargs)

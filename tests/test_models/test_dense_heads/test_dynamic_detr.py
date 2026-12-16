@@ -230,6 +230,10 @@ def test_predict_removes_duplicates_only_with_nms(nms: bool) -> None:
 
 
 @needs_cuda
+@pytest.mark.skipif(
+    torch.cuda.is_available() and not torch.cuda.is_bf16_supported(including_emulation=False),
+    reason='needs a GPU with bf16 convolutions',
+)
 def test_config_trains_and_predicts() -> None:
     register_all_modules()
     cfg = frozen_config(CONFIG).model

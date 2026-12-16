@@ -37,12 +37,14 @@ class RiODynamicStage(nn.Module):
         num_heads: int = 4,
         feedforward_channels: int = 2048,
         dropout: float = 0.1,
+        conv_backend: str = 'auto',
+        keep_filters: bool = True,
     ) -> None:
         super().__init__()
         self.self_attn = nn.MultiheadAttention(
             channels, num_heads, dropout=dropout, batch_first=True
         )
-        self.cross_attn = DynamicConv(channels, roi_size)
+        self.cross_attn = DynamicConv(channels, roi_size, conv_backend, keep_filters)
         self.ffn = nn.Sequential(
             nn.Linear(channels, feedforward_channels),
             nn.ReLU(inplace=True),
@@ -81,7 +83,8 @@ class RiODynamicDecoder(nn.Module):
         roi_backend (str): See :class:`MultiLevelRotatedRoIPool`.
         with_cp (bool): Checkpoint every stage (less memory, slower). Defaults to False.
         refinement (dict, optional): :class:`RefinementHeads` arguments.
-        **stage: ``num_heads``, ``feedforward_channels``, ``dropout``.
+        **stage: ``num_heads``, ``feedforward_channels``, ``dropout``, ``conv_backend``,
+            ``keep_filters`` (see :class:`DynamicConv`; defaults to ``with_cp``).
     """
 
     def __init__(
@@ -94,12 +97,14 @@ class RiODynamicDecoder(nn.Module):
         roi_backend: str = 'auto',
         with_cp: bool = False,
         refinement: dict | None = None,
-        **stage: int | float,
+        **stage: int | float | str,
     ) -> None:
         super().__init__()
         self.with_cp = with_cp
         self.roi_pool = MultiLevelRotatedRoIPool(strides, roi_size=roi_size, backend=roi_backend)
         self.position = QueryPosition(channels)
+        # Kept filters only live for one stage at a time when the stages are checkpointed.
+        stage.setdefault('keep_filters', with_cp)
         self.stages = nn.ModuleList(
             RiODynamicStage(channels, roi_size, **stage) for _ in range(num_layers)
         )

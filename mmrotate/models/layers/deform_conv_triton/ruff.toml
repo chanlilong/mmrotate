@@ -18,3 +18,4 @@ known-first-party = ["mmrotate"]
 # Triton derives argument specialisation from annotations, so only the tl.constexpr
 # arguments of a kernel carry a hint.
 "kernels.py" = ["ANN001"]
+"shared_kernels.py" = ["ANN001"]
