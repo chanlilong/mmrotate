@@ -1,0 +1,13 @@
+# vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda.yaml with rotary position embedding
+# (RoPE) in the decoder's self-attention, instead of adding the sine embedding to queries and
+# keys. The filters of the dynamic convolution keep the sine embedding. Same parameters and
+# initialisation, so the two runs differ in nothing else. Not trained yet.
+_base_: ./vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda.yaml
+
+model:
+  bbox_head:
+    decoder:
+      type: RiODynamicRoPEDecoder
+      rotary:
+        centre_waves: [8, 1600]  # px, shortest and longest; the longest is twice the 800 px patch
+        size_waves: [1, 20]  # doublings of w and h

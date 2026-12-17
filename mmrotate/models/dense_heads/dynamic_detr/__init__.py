@@ -4,7 +4,8 @@
 ``DynamicEncoder`` is a neck, ``RotatedDynamicDETRHead`` holds the decoder and the losses, so
 the detector is a plain ``mmdet.SingleStageDetector``. ``QueryRankingDynamicSoftLabelAssigner``
 is NWD-DSL-RKA for object queries. ``RiODynamicDecoder`` is the decoder with RiO-DETRv2's
-queries, box outputs and matching, for ``RotatedRiODETRHead``.
+queries, box outputs and matching, for ``RotatedRiODETRHead``; ``RiODynamicRoPEDecoder`` is the
+same with rotary position embedding in the self-attention.
 See ``configs/dynamic_detr/README.md``.
 """
 
@@ -14,6 +15,7 @@ from .head import RotatedDynamicDETRHead
 from .query_assigner import QueryRankingDynamicSoftLabelAssigner
 from .rio_decoder import RiODynamicDecoder
 from .roi_pool import MultiLevelRotatedRoIPool
+from .rope_decoder import RiODynamicRoPEDecoder
 
 __all__ = [
     'DynamicDecoder',
@@ -22,5 +24,6 @@ __all__ = [
     'MultiLevelRotatedRoIPool',
     'QueryRankingDynamicSoftLabelAssigner',
     'RiODynamicDecoder',
+    'RiODynamicRoPEDecoder',
     'RotatedDynamicDETRHead',
 ]

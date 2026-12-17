@@ -214,6 +214,26 @@ Most of the refinement happens early. Reading the trained model out after each s
 AP75 rises most, so the stages mainly tighten boxes that were already roughly right. All results are from one seed; the
 full tables are in the [SODA-A README](../soda_dinov3/README.md#dynamic-detr-decoder-the-best-run-so-far).
 
+## Variant: RoPE in the self-attention (not trained yet)
+
+[`vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-rope-6e-soda.yaml`](vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-rope-6e-soda.yaml)
+changes one thing: how the queries tell each other where they are (step (a)).
+
+| | This model | RoPE variant |
+|---|---|---|
+| Self-attention | sine embedding of the box, added to queries and keys | queries and keys are rotated by angles that grow with the box's position and size |
+| What two queries compare | their absolute boxes, as fractions of the image | their distance in pixels and the ratio of their sides |
+| Per-query filters | sine embedding | sine embedding, unchanged |
+| Box angle | left out | left out |
+
+- **Why:** the fastest sine wave spans the whole image, so boxes 10 px apart look almost the same. RoPE's waves go from
+  8 to 1600 px.
+- **What it could improve:** duplicates and false alarms more than mAP, because the tight boxes come from the rotated
+  crops.
+- **What it does not change:** the limit of 1,000 queries, which comes from the learned query vectors. The filters and
+  the starting boxes also still depend on the image size.
+- **Cost:** none measurable. The parameters and their initialisation are identical, so checkpoints load into both.
+
 ## Where to find it in the code
 
 Good reading order, following an image through the model:
