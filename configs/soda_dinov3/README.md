@@ -119,8 +119,37 @@ Config: `configs/dynamic_detr/vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-ri
   takes 0.71 s against 0.52 s.
 - **Training length:** val_mini mAP per epoch was 23.1 / 31.2 / 36.9 / 39.3 / 40.6 / 40.8, ahead of RiO-DETRv2 in every
   epoch and nearly flat at the end.
-- **Not separated:** the decoder is also deeper (6 stages against 3) and wider (feed-forward 2048 against 1024) than
-  RiO-DETRv2's, so part of the gain may come from size rather than from how queries read the image.
+- **Not fully separated:** the decoder is also deeper (6 stages against 3), wider (feed-forward 2048 against 1024) and
+  far larger (130 M parameters against 4 M, mostly the layers that make each query's filter) than RiO-DETRv2's. Depth
+  alone does not explain the gain: the output of stage 3 already scores 40.0 (next section). Size may: those 3 stages
+  still have 65 M parameters.
+
+#### How many decoder stages are needed: 3 or 4
+
+Every stage outputs its own boxes and scores, so one trained model can be read out after each stage. This is the
+6-stage checkpoint above on the full test split, with no retraining. Row 0 is the starting boxes, before any decoder
+stage. Speed is for a model built with that many stages, on an RTX 3090 with synthetic batches of 8 patches and 200
+objects per patch; the forward pass leaves out data loading.
+
+| Stages | mAP | AP50 | AP75 | small / large vehicle | FPPI at 70 / 80% recall | duplicates among FPs | decoder parameters | training step | forward pass |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 32.3 | 73.9 | 20.7 | 29.2 / 23.5 | 3.38 / 11.17 | 9% | – | – | – |
+| 1 | 36.4 | 73.3 | 30.9 | 34.0 / 30.0 | 4.11 / 10.56 | 23% | – | – | – |
+| 2 | 39.4 | 76.5 | 36.0 | 36.9 / 35.5 | 2.61 / 7.09 | 18% | 44 M | 0.97 s | 220 ms |
+| **3** | **40.0** | 76.9 | 37.2 | 37.7 / 36.2 | 2.33 / 6.22 | 18% | 65 M | 1.09 s | 235 ms |
+| **4** | **40.3** | 77.3 | 37.6 | 38.0 / 37.5 | 2.31 / 6.30 | 17% | 87 M | 1.21 s | 253 ms |
+| 5 | 40.4 | 77.4 | 37.7 | 38.2 / 37.8 | 2.24 / 6.37 | 17% | 109 M | 1.32 s | 265 ms |
+| 6 | 40.3 | 77.3 | 37.5 | 38.0 / 37.6 | 2.27 / 6.72 | 17% | 130 M | 1.43 s | 280 ms |
+| RiO-DETRv2 (3 layers) | 37.5 | 73.3 | 33.9 | 37.3 / 34.5 | 3.00 / 7.50 | 35% | 4 M | 0.90 s | 202 ms |
+
+- **Stages 1 and 2 do most of the work**, mainly by tightening the boxes: AP75 goes from 20.7 to 36.0.
+- **Stage 3 adds 0.6 mAP and stage 4 adds 0.3**, the latter mostly on large vehicles (+1.4). Stages 5 and 6 change mAP by
+  0.1 or less.
+- **Fewer stages save training time, less so at test time.** Against 6 stages, 4 stages cut the training step by 16% and
+  the forward pass by 10%; 3 stages cut them by 24% and 16%.
+- **Caveat:** stages 1–3 were trained together with the later ones, and learned from the last one through distillation.
+  They also lack the angle-certainty score correction, which only the last stage has. A model trained with 3 or 4
+  stages from the start may score differently; that run has not been done.
 
 ### Why the NWD assigners don't beat DSL
 
@@ -557,6 +586,8 @@ tools/soda_dinov3/run_experiments.sh collect  # -> work_dirs/soda_dinov3/results
 # false alarms: test-split predictions (new runs dump them in their test step), then the FP report
 tools/soda_dinov3/run_experiments.sh dump <config> [seed]   # -> <run>/preds_test.pkl
 tools/soda_dinov3/run_experiments.sh falsealarms            # -> false_alarms.md / .json, fppi_recall.png
+# accuracy and false alarms after each decoder stage of a trained Dynamic DETR (run inside the image)
+python tools/dynamic_detr/eval_stages.py <config> <checkpoint> --split test --out stages.json
 ```
 
 Each step runs in `mmrotate-dev:2026.10.24` and skips runs that already have test metrics. Tests:
