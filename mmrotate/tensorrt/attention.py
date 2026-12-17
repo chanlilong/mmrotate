@@ -42,6 +42,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from .queries import is_query_head, network_outputs
+
 logger = logging.getLogger(__name__)
 
 ATTENTION_FORMS = ('fused', 'fused-fp32acc', 'legacy')
@@ -75,7 +77,7 @@ def _plain_attention(q: Tensor, k: Tensor, v: Tensor, mask: Tensor | None, s: fl
     return _mask((q * s) @ k.transpose(-2, -1), mask).softmax(dim=-1) @ v
 
 
-def _low_dtype(x: Tensor) -> torch.dtype:
+def low_dtype(x: Tensor) -> torch.dtype:
     """The dtype the surrounding graph runs in (the autocast dtype, if on)."""
     if torch.is_autocast_enabled(x.device.type):
         return torch.get_autocast_dtype(x.device.type)
@@ -138,7 +140,7 @@ def sdpa_fused(
     _check_plain(dropout_p, is_causal, enable_gqa)
     if attn_mask is not None:  # masks are not exported in fused form
         return sdpa_legacy(query, key, value, attn_mask, scale=scale)
-    dtype = _low_dtype(query)
+    dtype = low_dtype(query)
     with torch.autocast(query.device.type, enabled=False):
         return _AttentionOp.apply(
             query.to(dtype), key.to(dtype), value.to(dtype), _scale(query, scale)
@@ -159,7 +161,7 @@ def sdpa_fused_fp32acc(
     _check_plain(dropout_p, is_causal, enable_gqa)
     if attn_mask is not None:
         return sdpa_legacy(query, key, value, attn_mask, scale=scale)
-    dtype = _low_dtype(query)
+    dtype = low_dtype(query)
     with torch.autocast(query.device.type, enabled=False):
         out = _AttentionOp.apply(query.float(), key.float(), value.float(), _scale(query, scale))
         return out.to(dtype)
@@ -179,7 +181,8 @@ class AttentionExporter:
         plan: One form for every call, or one form per attention call of a
             forward pass, in call order (the order is fixed for a traced,
             static-shape model). Calls beyond the plan wrap around, so the
-            same exporter serves any number of forward passes.
+            same exporter serves any number of complete forward passes; call
+            :meth:`restart` after one that was cut short.
     """
 
     def __init__(self, plan: str | Sequence[str]) -> None:
@@ -189,6 +192,22 @@ class AttentionExporter:
             raise ValueError(f'Unknown attention forms {unknown}; choose from {ATTENTION_FORMS}')
         self.plan = forms
         self.calls = 0
+
+    def restart(self) -> None:
+        """Make the next call the first one of a forward pass.
+
+        The quantization algorithms stop forward passes at the layer they look at, which
+        would leave every later call with the form of another one.
+        """
+        self.calls = 0
+
+    def check_complete(self) -> None:
+        """Raise unless the calls since :meth:`restart` were whole forward passes."""
+        if self.calls % len(self.plan):
+            raise RuntimeError(
+                f'{self.calls} attention calls do not fit the plan of {len(self.plan)}: '
+                'calls would be exported in the form of another one'
+            )
 
     def __call__(
         self, query: Tensor, key: Tensor, value: Tensor, *args: object, **kwargs: object
@@ -229,6 +248,7 @@ class AttentionStats:
         fp16_io_err: Error of fp32 math on fp16-rounded q, k, v
             (``fused-fp32acc``): the floor for an fp16 graph.
         masked: The call has an attention mask (exported in ``legacy`` form).
+        part: ``'head'`` for the self-attention of a DETR decoder.
     """
 
     index: int
@@ -242,6 +262,7 @@ class AttentionStats:
     fp16_err: float
     fp16_io_err: float
     masked: bool = False
+    part: str = 'backbone'
 
     def merge(self, other: 'AttentionStats') -> 'AttentionStats':
         """Worst case of two observations of the same call."""
@@ -257,6 +278,7 @@ class AttentionStats:
             fp16_err=max(self.fp16_err, other.fp16_err),
             fp16_io_err=max(self.fp16_io_err, other.fp16_io_err),
             masked=self.masked or other.masked,
+            part=self.part,
         )
 
 
@@ -265,6 +287,7 @@ class _Probe:
 
     def __init__(self) -> None:
         self.stats: list[AttentionStats] = []
+        self.part = 'backbone'
         self._index = 0
 
     def new_forward(self) -> None:
@@ -311,6 +334,7 @@ class _Probe:
                     _plain_attention(qh.float(), kh.float(), vh.float(), attn_mask, s)
                 ),
                 masked=attn_mask is not None,
+                part=self.part,
             )
         if self._index < len(self.stats):
             self.stats[self._index] = self.stats[self._index].merge(new)
@@ -322,18 +346,35 @@ class _Probe:
 
 @torch.no_grad()
 def probe_attention(model: nn.Module, batches: Iterable[Tensor]) -> list[AttentionStats]:
-    """Numerics of every attention call of ``model._forward`` over ``batches``.
+    """Numerics of every attention call of the network over ``batches``.
 
     Images are run one at a time in fp32, so the probe needs about the memory
     of one image's attention logits.
     """
     device = next(model.parameters()).device
+    from .export_patches import mha_slow_path
+
     probe = _Probe()
-    with patch_sdpa(probe):
-        for batch in batches:
-            for image in batch:
-                probe.new_forward()
-                model._forward(image[None].to(device))
+
+    def set_part(part: str) -> Callable[..., None]:
+        return lambda *_: setattr(probe, 'part', part)
+
+    head = getattr(model, 'bbox_head', None)
+    handles = []
+    if is_query_head(head):  # runs through ``final_outputs``, so hook the decoder
+        handles = [
+            head.decoder.register_forward_pre_hook(set_part('head')),
+            head.decoder.register_forward_hook(set_part('backbone')),
+        ]
+    try:
+        with patch_sdpa(probe), mha_slow_path():
+            for batch in batches:
+                for image in batch:
+                    probe.new_forward()
+                    network_outputs(model, image[None].to(device))
+    finally:
+        for handle in handles:
+            handle.remove()
     return probe.stats
 
 

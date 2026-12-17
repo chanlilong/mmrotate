@@ -9,7 +9,7 @@ inputs of the kernel: value, spatial shapes, reference points, raw sampling
 offsets and raw attention logits. The softmax, the sampling locations, the
 bilinear sampling and the weighted sum all happen inside the kernel.
 
-TensorRT side (:func:`register_plugins`): a ``tensorrt.plugin`` plugin with
+TensorRT side (:func:`register_msda_plugin`): a ``tensorrt.plugin`` plugin with
 two implementations of that node,
 
 - ``aot``: the kernel is compiled by Triton to PTX when the engine is built
@@ -21,48 +21,52 @@ Both read value / offsets / logits in the dtype of the graph (fp16, bf16 or
 fp32) and compute in fp32, as the training kernel does.
 """
 
-import ctypes
-import functools
 import logging
-import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 
 import torch
 from torch import Tensor
 
+from .ptx import (
+    PLUGIN_NAMESPACE,
+    PTX_VERSION_CAP,
+    as_torch,
+    compile_kernel,
+    driver_ptx_version,
+    plugin_ptx_arch,
+    ptx_target,
+    ptx_version,
+    strip_hidden_params,
+    tracing_paused,
+    triton_type,
+)
+
 logger = logging.getLogger(__name__)
 
-PLUGIN_NAMESPACE = 'mmrotate'
 PLUGIN_NAME = 'MSDAFused'
 PLUGIN_ID = f'{PLUGIN_NAMESPACE}::{PLUGIN_NAME}'
 PLUGIN_MODES = ('aot', 'jit')
+__all__ = [
+    'PLUGIN_ID',
+    'PLUGIN_MODES',
+    'PLUGIN_NAME',
+    'PLUGIN_NAMESPACE',
+    'PTX_VERSION_CAP',
+    'MSDAExportFunction',
+    'compile_msda_kernel',
+    'driver_ptx_version',
+    'export_msda_as_plugin',
+    'plugin_ptx_arch',
+    'ptx_target',
+    'ptx_version',
+    'register_msda_plugin',
+    'strip_hidden_params',
+]
 # Launch config used when the kernel was not autotuned for a shape (CPU-side tests).
 _DEFAULT_TUNING = (2, 1)
 # (H, C, L, P, LR, value dtype name) -> (BLOCK_N, num_warps), filled while tracing.
 _TUNED: dict[tuple, tuple[int, int]] = {}
-# Compute capability (e.g. 80) the ahead-of-time kernel is compiled for; None: the current GPU.
-_PTX_ARCH: int | None = None
-# Highest PTX ISA version (x10) put in an engine: what a CUDA 13.0 driver JIT-compiles, the
-# oldest driver TensorRT for CUDA 13 runs on. Triton otherwise uses its ptxas's version (9.3
-# for Blackwell with Triton 3.8), which older drivers reject when TensorRT loads the kernel.
-PTX_VERSION_CAP = 90
-
-
-@contextmanager
-def _tracing_paused() -> Iterator[None]:
-    """Pause the TorchScript tracer, under which tensor shapes are tensors.
-
-    The kernel launch needs plain ints (compile-time constants, grid sizes);
-    the tracer records the surrounding ``autograd.Function`` call as one node
-    either way.
-    """
-    state = torch._C._get_tracing_state()
-    torch._C._set_tracing_state(None)
-    try:
-        yield
-    finally:
-        torch._C._set_tracing_state(state)
 
 
 class _MSDAOp(torch.autograd.Function):
@@ -85,7 +89,7 @@ class _MSDAOp(torch.autograd.Function):
     ) -> Tensor:
         from mmrotate.models.backbones.cradiov4 import msda_triton_fused as fused
 
-        with _tracing_paused():
+        with tracing_paused():
             out = fused.msda_fused_fwd(value, spatial_shapes, reference_points, offsets, logits)
             best = getattr(fused._msda_fused_fwd_kernel, 'best_config', None)
             if best is not None:
@@ -155,87 +159,9 @@ def export_msda_as_plugin() -> Iterator[None]:
         ms_deform_attn.FusedMSDAFunction = original
 
 
-@contextmanager
-def plugin_ptx_arch(arch: int | None) -> Iterator[None]:
-    """Compile the ahead-of-time plugin kernel for compute capability ``arch``.
-
-    By default Triton compiles for the GPU it runs on, and for sm_90 and newer
-    it targets the architecture-specific ISA (``sm_120a``), whose PTX the
-    driver cannot JIT for any other GPU. ``plugin_ptx_arch(80)`` gives
-    ``.target sm_80`` PTX, which the driver JIT-compiles on every Ampere or
-    newer GPU (used for ``--hardware-compat ampere+`` engines).
-    """
-    global _PTX_ARCH
-    previous, _PTX_ARCH = _PTX_ARCH, arch
-    try:
-        yield
-    finally:
-        _PTX_ARCH = previous
-
-
-def ptx_target(ptx: str) -> str:
-    """The ``.target`` of a PTX module, e.g. ``'sm_80'`` or ``'sm_120a'``."""
-    match = re.search(r'^\s*\.target\s+(\w+)', ptx, re.M)
-    if match is None:
-        raise ValueError('No .target directive in the PTX')
-    return match.group(1)
-
-
-@functools.cache
-def driver_ptx_version() -> int:
-    """Highest PTX ISA version (x10, e.g. 90) the installed CUDA driver JIT-compiles."""
-    from triton.backends.nvidia.compiler import ptx_get_version
-
-    version = ctypes.c_int()
-    if ctypes.CDLL('libcuda.so.1').cuDriverGetVersion(ctypes.byref(version)) != 0:
-        raise RuntimeError('cuDriverGetVersion failed')
-    return ptx_get_version(f'{version.value // 1000}.{version.value % 1000 // 10}')
-
-
-def ptx_version(ptx: str) -> str:
-    """The ``.version`` of a PTX module, e.g. ``'9.0'``."""
-    match = re.search(r'^\s*\.version\s+([\d.]+)', ptx, re.M)
-    if match is None:
-        raise ValueError('No .version directive in the PTX')
-    return match.group(1)
-
-
-def strip_hidden_params(ptx: str, kernel_name: str, num_params: int) -> str:
-    """Drop the trailing kernel parameters Triton adds to every kernel.
-
-    Triton >= 3.3 appends ``global_scratch`` / ``profile_scratch`` pointers to
-    the kernel signature. TensorRT passes exactly the declared tensors and
-    scalars, so the extra parameters are removed from the PTX entry; they must
-    be unused (Triton leaves them unused unless the kernel needs scratch
-    memory).
-    """
-    pattern = re.compile(r'(\.entry\s+' + re.escape(kernel_name) + r'\s*\()(.*?)(\n\))', re.S)
-    match = pattern.search(ptx)
-    if match is None:
-        raise ValueError(f'No entry {kernel_name} in the PTX')
-    params = [p.strip().rstrip(',') for p in match.group(2).strip().splitlines() if p.strip()]
-    if len(params) < num_params:
-        raise ValueError(f'{kernel_name} has {len(params)} parameters, expected {num_params}')
-    body = ptx[match.end() :]
-    for extra in params[num_params:]:
-        name = extra.split()[-1]
-        if re.search(re.escape(name) + r'\b', body):
-            raise ValueError(f'Hidden kernel parameter {name} is used; cannot strip it')
-    kept = ',\n'.join('\t' + p for p in params[:num_params])
-    return ptx[: match.start()] + match.group(1) + '\n' + kept + match.group(3) + body
-
-
-_TRITON_TYPES = {'HALF': 'fp16', 'BF16': 'bf16', 'FLOAT': 'fp32', 'INT64': 'i64', 'INT32': 'i32'}
 _SIGNATURE_ORDER = (
     'value_ptr', 'shapes_ptr', 'ref_ptr', 'off_ptr', 'logit_ptr', 'N', 'I', 'ref_sb', 'out_ptr',
 )  # fmt: skip
-
-
-def _triton_type(dtype: object) -> str:
-    name = getattr(dtype, 'name', str(dtype))
-    if name not in _TRITON_TYPES:
-        raise TypeError(f'MSDAFused does not support {name} tensors')
-    return _TRITON_TYPES[name]
 
 
 def compile_msda_kernel(
@@ -269,16 +195,9 @@ def compile_msda_kernel(
         memory it needs in bytes.
     """
     import triton
-    from triton.backends.compiler import GPUTarget
-    from triton.compiler.compiler import make_backend
-    from triton.runtime import driver
 
     from .msda_kernel import msda_fused_fwd_trt_kernel
 
-    arch = arch if arch is not None else _PTX_ARCH
-    target = driver.active.get_current_target()
-    if arch is not None:
-        target = GPUTarget(target.backend, arch, target.warp_size)
     signature = {
         'value_ptr': f'*{dtypes["value"]}',
         'shapes_ptr': f'*{dtypes["shapes"]}',
@@ -291,71 +210,19 @@ def compile_msda_kernel(
         'out_ptr': f'*{dtypes["out"]}',
     }
     assert tuple(signature) == _SIGNATURE_ORDER
-    # Triton's JIT marks 16-byte aligned pointers ("D"), which is what lets the
-    # compiler vectorise the value gathers (~10x faster kernel). An ahead-of-time
-    # compile has no tensors to look at, so the alignment is declared here;
-    # TensorRT and torch both allocate tensors with a larger alignment.
-    backend = make_backend(target)
-    aligned = backend.parse_attr('D')
-    attrs = {(i,): aligned for i, ty in enumerate(signature.values()) if ty.startswith('*')}
-    src = triton.compiler.ASTSource(
-        fn=msda_fused_fwd_trt_kernel,
-        signature=signature,
-        constexprs=dict(
-            H=H, C=C, L=L, P=P, LR=LR,
-            BLOCK_LP=triton.next_power_of_2(L * P),
-            BLOCK_C=triton.next_power_of_2(C),
-            BLOCK_N=block_n,
-        ),
-        attrs=attrs,
+    constexprs = dict(
+        H=H, C=C, L=L, P=P, LR=LR,
+        BLOCK_LP=triton.next_power_of_2(L * P),
+        BLOCK_C=triton.next_power_of_2(C),
+        BLOCK_N=block_n,
     )  # fmt: skip
-    # The PTX is JIT-compiled by the driver where the engine runs, so its ISA version is capped
-    # (the kernel uses nothing newer); never above what the ptxas Triton uses for ``arch`` reads.
-    from triton.backends.nvidia.compiler import get_ptxas, ptx_get_version
-
-    version = min(
-        PTX_VERSION_CAP, driver_ptx_version(), ptx_get_version(get_ptxas(target.arch).version)
-    )
-    options = {'num_warps': num_warps, 'ptx_version': version}
-    compiled = triton.compile(src, target=target, options=options)
-    meta = compiled.metadata
-    if meta.global_scratch_size or meta.profile_scratch_size:
-        raise RuntimeError('The MSDA kernel needs Triton scratch memory, which TensorRT lacks')
-    ptx = strip_hidden_params(compiled.asm['ptx'], meta.name, len(signature))
-    if arch is not None and ptx_target(ptx) != f'sm_{arch}':
-        raise RuntimeError(f'Triton compiled the kernel for {ptx_target(ptx)}, not sm_{arch}')
-    return meta.name, ptx, int(meta.shared)
-
-
-class _CudaArray:
-    """``__cuda_array_interface__`` view of a TensorRT plugin tensor."""
-
-    def __init__(self, ptr: int, shape: tuple[int, ...], typestr: str) -> None:
-        self.__cuda_array_interface__ = dict(
-            shape=shape, typestr=typestr, data=(ptr, False), version=3, strides=None
-        )
-
-
-_TORCH_VIEWS = {
-    'HALF': ('<f2', torch.float16),
-    'BF16': ('<i2', torch.bfloat16),
-    'FLOAT': ('<f4', torch.float32),
-    'INT64': ('<i8', torch.int64),
-    'INT32': ('<i4', torch.int32),
-}
-
-
-def _as_torch(tensor: object) -> Tensor:
-    """A torch view of a ``tensorrt.plugin.Tensor`` (bf16 goes through int16)."""
-    typestr, dtype = _TORCH_VIEWS[tensor.dtype.name]
-    array = _CudaArray(int(tensor.data_ptr), tuple(tensor.shape), typestr)
-    return torch.as_tensor(array, device='cuda').view(dtype)
+    return compile_kernel(msda_fused_fwd_trt_kernel, signature, constexprs, num_warps, arch)
 
 
 _REGISTERED = False
 
 
-def register_plugins() -> None:
+def register_msda_plugin() -> None:
     """Register the ``mmrotate::MSDAFused`` plugin with TensorRT (idempotent)."""
     global _REGISTERED
     if _REGISTERED:
@@ -401,8 +268,8 @@ def register_plugins() -> None:
         ref_sb = 0 if ref.shape[0] == 1 else N * LR * 2
         with torch.cuda.stream(torch.cuda.ExternalStream(stream)):
             msda_fused_fwd_trt_kernel[(triton.cdiv(N, block_n), B, H)](
-                _as_torch(value), _as_torch(shapes), _as_torch(ref), _as_torch(offsets),
-                _as_torch(logits), N, I, ref_sb, _as_torch(outputs[0]),
+                as_torch(value), as_torch(shapes), as_torch(ref), as_torch(offsets),
+                as_torch(logits), N, I, ref_sb, as_torch(outputs[0]),
                 H=H, C=C, L=L, P=P, LR=LR,
                 BLOCK_LP=triton.next_power_of_2(L * P),
                 BLOCK_C=triton.next_power_of_2(C),
@@ -432,12 +299,12 @@ def register_plugins() -> None:
         LR = const(ref.shape_expr[2])
         name, ptx, shared = compile_msda_kernel(
             dict(
-                value=_triton_type(value.dtype),
-                shapes=_triton_type(shapes.dtype),
-                ref=_triton_type(ref.dtype),
-                off=_triton_type(offsets.dtype),
-                logit=_triton_type(logits.dtype),
-                out=_triton_type(outputs[0].dtype),
+                value=triton_type(value.dtype),
+                shapes=triton_type(shapes.dtype),
+                ref=triton_type(ref.dtype),
+                off=triton_type(offsets.dtype),
+                logit=triton_type(logits.dtype),
+                out=triton_type(outputs[0].dtype),
             ),
             H, C, L, P, LR, block_n, num_warps,
         )  # fmt: skip

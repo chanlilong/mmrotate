@@ -11,9 +11,51 @@ Any single-stage detector whose `bbox_head.forward` returns (nested tuples of) t
 `predict_by_feat` takes them is supported. Tested: the rotated RTMDet heads (incl. the DCFL head)
 with C-RADIOv4-H (plain, ViT-CoMer, ViTDet, LoRA), DINOv3 ViT-S (CoMer, ViTDet, LoRA) and DINOv3
 ConvNeXt-T backbones. These are the model families of every config in `configs/cradio` and
-`configs/soda_dinov3` (the others differ in training settings or a CoMer option). Two-stage and
+`configs/soda_dinov3` (the others differ in training settings or a CoMer option). The query-based
+detectors of `configs/rio_detr` and `configs/dynamic_detr` (RiO-DETRv2 and Dynamic DETR) are
+supported too, see [Query-based detectors](#query-based-detectors-rio-detrv2-dynamic-detr). Two-stage and
 refine-stage detectors (Faster R-CNN, Oriented R-CNN, S2ANet, R3Det, ...) are rejected: their RoI
 ops and dynamic proposal counts have no static-shape TensorRT export.
+
+## Expected speedup
+
+**Expect a TensorRT fp16 engine of a ViT detector to run 1.6-2.0x as fast as PyTorch with AMP at
+batch 8, and 1.9-2.4x at batch 1, with the same mAP** (within 0.1). ConvNeXt gains less, 1.3-1.6x.
+End to end, with NMS, the gain is smaller for detectors that need it. Measured on SODA-A patches of
+800x800, in images per second. "Network" is the forward pass; "end to end" adds the box decoding and NMS, which stay in
+PyTorch.
+
+| model | GPU | batch | network: torch AMP | TensorRT | speedup | end to end: torch AMP | TensorRT | speedup | mAP x 100: torch | TensorRT |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Dynamic DETR** (no encoder), DINOv3 ViT-S CoMer | RTX 3090 | 8 | 28.2 | 51.1 | **1.8x** | 27.8 | 50.0 | **1.8x** | 40.77 | 40.74 |
+| | RTX 3090 | 1 | 18.2 | 44.6 | **2.4x** | 18.0 | 42.3 | **2.3x** | | |
+| **RiO-DETRv2-M**, DINOv3 ViT-S CoMer | RTX 3090 | 8 | 39.2 | 70.6 | **1.8x** | 38.4 | 68.5 | **1.8x** | 37.60 | 37.67 |
+| | RTX 3090 | 1 | 24.2 | 58.4 | **2.4x** | 24.0 | 55.9 | **2.3x** | | |
+| RiO-DETRv2-M, C-RADIOv4-H CoMer (untrained head) | RTX 3090 | 1 | 5.4 | 10.1 | **1.9x** | 5.4 | 10.1 | **1.9x** | | |
+| RTMDet, DINOv3 ViT-S CoMer | RTX 3090 | 8 | 32.0 | 56.0 | 1.8x | 29.0 | 47.5 | 1.6x | | |
+| RTMDet, DINOv3 ViT-S ViTDet | RTX 3090 | 8 | 66.0 | 128.9 | 2.0x | 51.9 | 84.3 | 1.6x | 17.78 | 17.78 |
+| RTMDet, DINOv3 ConvNeXt-T | RTX 3090 | 8 | 115.6 | 185.3 | 1.6x | 85.9 | 118.3 | 1.4x | 38.48 | 38.46 |
+| RTMDet, DINOv3 ViT-S CoMer-LoRA | RTX 6000 Ada | 8 | 41.6 | 65.2 | 1.6x | 38.0 | 58.4 | 1.5x | | 38.30 |
+| RTMDet, DINOv3 ConvNeXt-T | RTX 6000 Ada | 8 | 181.0 | 232.3 | 1.3x | 130.4 | 151.6 | 1.2x | | 38.40 |
+| RTMDet, DINOv3 ViT-S CoMer-LoRA | RTX PRO 6000 Blackwell | 8 | 72.9 | 128.9 | 1.8x | 64.9 | 108.6 | 1.7x | 38.33 | 38.30 |
+| RTMDet, DINOv3 ConvNeXt-T | RTX PRO 6000 Blackwell | 8 | 313.8 | 470.7 | 1.5x | 186.6 | 226.7 | 1.2x | 38.43 | 38.40 |
+
+"Torch AMP" is the faster of fp16 and bf16 autocast where both were measured, with the Triton kernels
+of this repository. What moves the number:
+
+- **Against PyTorch in fp32 the speedup is about 4x** (4.3x for both DETRs at batch 8). fp32 is what
+  `tools/test.py` runs by default, so this is the difference you see there. Most of it is the
+  precision, not TensorRT.
+- **Small batches gain more**: PyTorch launches thousands of small operations, and at batch 1 that
+  overhead is a larger part of the time.
+- **NMS is not accelerated.** It costs RTMDet up to half of the end-to-end time. The DETRs need no NMS, so
+  they keep nearly the whole network speedup end to end.
+- **The GPU matters**: gains on the RTX 6000 Ada were smaller. Measure your own model with `bench.py`
+  (step 3 of the guide).
+- **INT8 pays off for large backbones only.** With AWQ it is 1.2x faster than fp16 on C-RADIOv4-H, and 4-6%
+  slower on the ViT-S DETRs. FP8 needs an Ada, Hopper or Blackwell GPU. See [INT8](#int8) and the results.
+
+Details of every measurement are under [Results](#results).
 
 Requirements: `tensorrt` (tested with `tensorrt-cu13==11.4.0.106`), `onnx` (fused attention
 export) and, for INT8 / FP8, `nvidia-modelopt` (0.47.0, without the `[onnx]` extra). They are in
@@ -56,8 +98,8 @@ model tested and is the fastest accurate engine on an RTX 3090. Nothing else nee
 - the input size comes from the test pipeline (`--input-shape H W` to override), the batch size is
   static (`--batch-size`; other batch sizes are run in chunks);
 - ViT attention is exported in the form TensorRT fuses (`--attention auto`);
-- ViT-CoMer deformable attention becomes a TensorRT plugin around the Triton kernel, embedded in
-  the engine (`--msda auto`).
+- deformable attention (ViT-CoMer, RiO-DETRv2) and rotated RoI pooling (Dynamic DETR) become
+  TensorRT plugins around the Triton kernels, embedded in the engine (`--msda auto`).
 
 ### 2. Check the conversion
 
@@ -67,7 +109,7 @@ logs the report, which is also in `trt_meta.json`. Look at:
 - `finite: true` and a `max_rel_err` around 1e-2 or below for fp16 (the engine computes the same
   function);
 - `fusion`: `mha` should equal `attention_calls` for a ViT, and `plugins` the number of
-  deformable-attention modules for ViT-CoMer. Fewer `mha` layers means slower attention; add
+  deformable-attention modules for ViT-CoMer, plus one per decoder layer for the DETRs. Fewer `mha` layers means slower attention; add
   `--require-fused-attention` to make that an error.
 
 ### 3. Evaluate and benchmark
@@ -224,13 +266,13 @@ records both, and loading warns on a mismatch.
 | `--batch-size` | 1 | static engine batch; bigger batches are run in chunks, the last one padded |
 | `--calib-split` / `--calib-num` | `train` / 64 | INT8 / FP8 calibration images (shuffled, seed 0) |
 | `--calib-method` | `max` | `max`, `mse` (ModelOpt algorithms), `entropy`, `percentile` (activation histograms, INT8 only) |
-| `--quant-exclude` | see below | fnmatch patterns of module names kept in fp16 |
+| `--quant-exclude` | see below | fnmatch patterns of module names kept in fp16; by default this includes the whole head of a DETR |
 | `--quant-algo` | none | INT8 refinement after calibration, comma-separated: `awq-scale`, `awq-clip`, `gptq` (see INT8 below) |
 | `--quant-auto-exclude BUDGET` | off | INT8: leave the most sensitive layers in fp16 so the summed single-layer output noise stays below `BUDGET` (e.g. `0.01`) |
 | `--quant-fp32-layers` | with auto-exclude | INT8: type the quantized layers fp32 instead of fp16 (needed for partially quantized graphs) |
 | `--attention` | `auto` | ViT attention export: `auto`, `fused`, `fused-fp32acc`, `legacy` (see Attention below); always `legacy` for `fp32` |
 | `--require-fused-attention` | off | fail unless TensorRT fused every attention call |
-| `--msda` | `auto` | ViT-CoMer deformable attention: `aot` / `jit` TensorRT plugin around the Triton kernel, or `gridsample`; `auto` = `aot`, falling back to `jit` if the build fails |
+| `--msda` | `auto` | deformable attention and rotated RoI pooling: `aot` / `jit` TensorRT plugins around the Triton kernels, or `gridsample`; `auto` = `aot`, falling back to `jit` if the build fails |
 | `--verify N` | 8 | compare raw outputs and detections with the torch model on N `--verify-split` images; stored in `trt_meta.json` |
 | `--keep-onnx` | off | keep `end2end.onnx` (+ external weights) next to the engine |
 | `--hardware-compat` | `none` | GPUs the engine runs on: `none` (the build GPU's compute capability), `ampere+` (every compute capability 8.0+ GPU; not with `fp8`), `same-cc` (GPUs with the build GPU's compute capability). See Running on other GPUs |
@@ -239,7 +281,7 @@ records both, and loading warns on a mismatch.
 
 ## How it works
 
-- **Engine = `detector._forward(inputs)`**: backbone, neck and `bbox_head.forward`, i.e. the raw
+- **Engine = `queries.network_outputs(detector, inputs)`**: backbone, neck and `bbox_head.forward`, i.e. the raw
   per-level outputs (`cls_scores`, `bbox_preds`, `angle_preds`, ...). Their nesting is stored in
   `trt_meta.json` (`output_spec`). `TRTSingleStageDetector.predict` rebuilds it and calls the
   unchanged `bbox_head.predict_by_feat` (decoding, score filtering, rotated NMS, rescaling), so the
@@ -254,6 +296,7 @@ records both, and loading warns on a mismatch.
   - DCFL head DCNv2 (`torchvision.ops.deform_conv2d`, no ONNX export): `deform_conv.py`, the same
     operation as `grid_sample` + a grouped 1x1 conv (tested against torchvision);
   - ViTDet `LayerNorm2d`: constant `normalized_shape`;
+  - the DETR heads and the fast CoMer's fp16 LayerNorm: `detr_patches.py` (see Query-based detectors);
   - `F.scaled_dot_product_attention` (timm / RADIO ViTs): an ONNX `Attention` node that TensorRT
     runs as one fused kernel, or (`--attention legacy`, fp32 engines) explicit matmuls with fp32
     logits (see Attention below);
@@ -343,6 +386,57 @@ Three details the ahead-of-time compile needs (`plugins/msda.py`):
 TensorRT 11.4 corrupts the heap when an execution context of an engine with `jit` plugins is
 destroyed without ever having run. `TRTEngine` therefore creates its context on first use.
 
+## Query-based detectors (RiO-DETRv2, Dynamic DETR)
+
+All detectors of `configs/rio_detr` and `configs/dynamic_detr` convert with the same commands as
+above, including the RoPE variant. For example:
+
+```bash
+CONFIG=configs/dynamic_detr/vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda.yaml
+CKPT=work_dirs/dynamic_detr/vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda/epoch_6.pth
+python tools/tensorrt/convert.py $CONFIG $CKPT --out-dir work_dirs/trt/dynamic_detr_fp16 \
+    --precision fp16 --batch-size 8
+```
+
+**What the engine returns.** The class logits and pixel boxes of the last decoder layer
+(`bbox_head.final_outputs`), which go to the same `predict_by_feat` as in PyTorch. The outputs of the
+earlier layers and the denoising queries only exist for training and are left out.
+
+**What is exported differently** (`detr_patches.py`; each form is tested against the original):
+
+| part | in the engine |
+|---|---|
+| self-attention of the decoder (`nn.MultiheadAttention`, or with RoPE) | TensorRT's fused attention, as for the ViT |
+| rotated deformable attention (RiO-DETRv2) | the `MSDAFused` plugin of ViT-CoMer, with the box centre as reference point |
+| rotated RoI pooling (Dynamic DETR) | the `RotatedRoIPool` plugin, see below |
+| one filter per query (Dynamic DETR) | plain matmuls; TensorRT fuses the product with its LayerNorm and ReLU |
+| deformable convolutions of the 6-layer encoder | `grid_sample`, as for the DCFL head. Correct, but not optimised or benchmarked |
+
+PyTorch pools the boxes level by level, which gives tensors whose size depends on the image. The
+`RotatedRoIPool` kernel gets all pyramid levels as one tensor and the level of every box, and pools
+all boxes in one launch, so every shape is static. `--msda` selects its form too: `aot`, `jit`, or
+`gridsample` (standard ONNX ops; samples every box from every level, so it is much slower).
+
+**Checking a conversion.** The queries are the 1,000 best-scoring locations of the image, in order of
+their score. A rounding error can swap two of them, and comparing outputs row by row would then
+compare different objects. The engine therefore also returns which locations it picked, and
+`--verify` runs the torch model on exactly those. `same_queries` in the report is the share of the
+torch model's own picks that the engine picked too (98% for both models). The other values mean the
+same as for dense detectors.
+
+Dynamic DETR's `max_rel_err` (0.36) and `noise` (3e-3) are higher than RiO-DETRv2's (0.08 and 1e-4).
+Its mAP is unchanged, and all 71 detections above a score of 0.3 are reproduced. The difference is in
+queries that score near 0, whose boxes have nothing to settle on. On 32 images, boxes that score above 0.3
+move by 0.01 px (median) and 0.8 px at most, less than between torch fp32 and torch bf16 AMP (0.04 and
+1.1 px).
+
+**Limits.**
+
+- The engine has a fixed input size, and the box units depend on it. Convert at the size the model was
+  trained at (the default).
+- `RotatedDynamicDETRHead` (the plain Dynamic DETR) starts its queries from the whole image. The
+  engine takes its own input size for that, not the size of an image that was padded to it.
+
 ## INT8
 
 `--precision int8` alone is ModelOpt's range calibration (`--calib-method`). Three refinement
@@ -376,8 +470,28 @@ near 0). Three consequences:
 - With fused attention, the projection after the attention (`*.attn.proj`) is kept unquantized: a
   Q node directly on the attention output makes TensorRT build an int8 attention, which has no
   kernel beyond 512 tokens.
-- `--quant-auto-exclude` is refused for models with fused attention: fp32-typed linear layers
+- `--quant-auto-exclude` is refused for backbones with fused attention: fp32-typed linear layers
   around the attention leave it without a kernel. For ViTs, use `--quant-algo awq-scale` alone.
+  The attention of a DETR decoder does not count, as its head stays fp16.
+
+DETR heads stay in fp16 by default, so only the backbone and neck are quantized. Behind a large
+backbone that is nearly all of the work. To quantize the head too, give the list of exclusions
+yourself, e.g. `--quant-exclude '*.sampling_offsets*' '*.attention_weights*'`. The noise measurements,
+also those inside `--quant-auto-exclude`, compare the same queries on both sides (see
+Query-based detectors).
+
+Two things that went wrong for AWQ in earlier versions, in case an engine from back then is in use:
+
+- The per-channel scales came from 2 calibration batches. A channel that was silent there but spikes in
+  another image could set the step size of its whole layer. The ranges now come from all calibration images.
+- The layer-by-layer search could shift which attention call is exported with fp32 accumulation. The first
+  block of a DINOv3 ViT then overflows to NaN, and the INT8 layers after it hide that: the engine
+  returns finite, constant outputs. `convert.py` rejected such engines for their noise.
+
+On an RTX 3090, TensorRT 11.4 fails with `No supported formats for ... Conv` on a quantized convolution
+whose bias is zero, as in layers that were never trained. All-zero biases are therefore removed before
+quantization, which changes nothing in the result. Biases that are almost zero, or the same for every
+channel, still fail; trained models are not affected.
 
 ## Running on other GPUs (Ampere, Ada, Blackwell)
 
@@ -714,6 +828,93 @@ INT8 (same setup; calibrated on 64 train images with `max`; "fp16 layers" are th
   kernel for a transposed convolution of the pyramid. Adding `'*backbone.fpn.stages.*'` to
   `--quant-exclude` keeps those stages in fp16 (the two rows marked above); with `awq-scale` the
   default exclusions build.
+
+### Query-based detectors on an RTX 3090 (TensorRT 11.4, torch 2.14)
+
+Driver 595.112, SODA-A `val_mini` (2588 patches of 800x800) for the mAP, `bench.py --e2e` on dataset
+images for the speed, each engine built and timed with nothing else on the GPU. The checkpoints are `epoch_6.pth` of
+`work_dirs/dynamic_detr/vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda` and
+`work_dirs/rio_detr/vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda`, one training seed each. No NMS.
+
+| model | runtime | batch 8: network | end to end | batch 1: network | end to end | mAP x 100 |
+|---|---|---:|---:|---:|---:|---:|
+| Dynamic DETR, no encoder | torch fp32 | 11.9 | 11.8 | 10.1 | 10.0 | 40.77 |
+| | torch fp16 AMP | 27.4 | 27.0 | 18.2 | 17.9 | |
+| | torch bf16 AMP | 28.2 | 27.8 | 18.2 | 18.0 | |
+| | **TensorRT fp16** | **51.1** | **50.0** | **44.6** | **42.3** | **40.74** |
+| RiO-DETRv2-M | torch fp32 | 16.4 | 16.2 | 13.9 | 13.8 | 37.60 |
+| | torch fp16 AMP | 39.1 | 38.4 | 24.2 | 24.0 | |
+| | torch bf16 AMP | 39.2 | 38.4 | 23.9 | 23.4 | |
+| | **TensorRT fp16** | **70.6** | **68.5** | **58.4** | **55.9** | **37.67** |
+
+In milliseconds, one batch of 8 takes 160 ms end to end for Dynamic DETR and 117 ms for RiO-DETRv2; a single
+image takes 24 ms and 18 ms. All attention calls are fused (18 and 15).
+
+Where the time goes (`profile_engine.py`, ms per batch of 8):
+
+| component | Dynamic DETR | RiO-DETRv2 |
+|---|---:|---:|
+| ViT (attention, MLPs, rest) | 27.0 | 27.7 |
+| CoMer adapter: deformable attention | 9.9 | 9.9 |
+| CoMer adapter: rest | 46.9 | 47.4 |
+| neck | 27.0 | 26.5 |
+| starting boxes (head before the decoder) | 6.5 | 4.3 |
+| decoder: self-attention | 2.4 | 1.2 |
+| decoder: rotated RoI pooling | 11.5 | |
+| decoder: filters (Dynamic DETR) / deformable attention (RiO-DETRv2) | 32.0 | 7.1 |
+| decoder: box and class outputs, rest | 5.3 | 2.2 |
+| unattributed | 1.4 | 1.4 |
+| total while profiling | 169.9 | 127.7 |
+
+- **The backbone and neck take about 111 of the 170 / 128 ms**, the same in both. The decoders differ: 51 ms for Dynamic
+  DETR's 6 stages against 11 ms for RiO-DETRv2's 3 layers.
+- **The per-query filters are the largest part of Dynamic DETR's decoder** (32 ms, 5.3 ms per stage): about half makes the
+  256 x 256 filters, about a third applies them. Fewer stages are the direct way to save time: 4 of the 6 stages gave the same
+  mAP (see `configs/soda_dinov3/README.md`).
+
+INT8 on the same two models (batch 8, images / s; calibrated on 64 train images with `max`; `noise` is `verify.noise`). "fp16
+head" is the default, "INT8 head" passes `--quant-exclude '*.sampling_offsets*' '*.attention_weights*'`:
+
+| model | engine | network | end to end | mAP x 100 | noise |
+|---|---|---:|---:|---:|---:|
+| Dynamic DETR, no encoder | fp16, for reference | 51.1 | 50.0 | 40.74 | 0.003 |
+| | INT8 plain, fp16 head | 58.0 | 56.5 | 14.38 | 0.50 |
+| | INT8 plain, INT8 head | 61.5 | 60.0 | 14.38 | 0.47 |
+| | **INT8 `awq-scale`, fp16 head** | 48.8 | 47.8 | **40.33** | 0.041 |
+| | INT8 `awq-scale`, INT8 head | 50.7 | 49.5 | 40.07 | 0.045 |
+| RiO-DETRv2-M | fp16, for reference | 70.0 | 67.9 | 37.67 | 1e-4 |
+| | INT8 plain, fp16 head | 83.0 | 80.1 | 19.04 | 1.05 |
+| | INT8 plain, INT8 head | 81.1 | 78.3 | 18.63 | 1.01 |
+| | **INT8 `awq-scale`, fp16 head** | 66.0 | 64.1 | **36.89** | 0.011 |
+| | INT8 `awq-scale`, INT8 head | 63.8 | 62.1 | 36.85 | 0.012 |
+
+- **Use AWQ for INT8.** Plain INT8 loses half to two thirds of the mAP, as on the RTMDet models with the same backbone. With AWQ the loss is
+  0.4 mAP (Dynamic DETR) and 0.8 (RiO-DETRv2).
+- **INT8 does not pay off with this small backbone**: with AWQ the engines are 4-6% slower than fp16.
+- **Keep the DETR head in fp16.** Quantizing it too gives no accuracy (-0.3 and 0.0 mAP) and changes the speed by 4% or less.
+- FP8 was not measured: it needs compute capability 8.9+. Its calibration and ONNX export are tested on the RTX 3090.
+
+### Large backbone: C-RADIOv4-H with the RiO-DETRv2 head, on an RTX 3090
+
+The pretrained C-RADIOv4-H (ViT-H/16) with a CoMer adapter and the RiO-DETRv2-M head: 826 M parameters, 705 M of
+them in the backbone. Batch 1 at 800x800. **The adapter, neck and head are untrained, so there is no accuracy to report**: this
+shows that the conversion fits in 24 GB, and the speed.
+
+| runtime | ms per image, end to end | images / s | speedup over torch AMP |
+|---|---:|---:|---:|
+| torch fp32 | 519.7 | 1.9 | |
+| torch fp16 AMP | 186.5 | 5.4 | 1.0x |
+| torch bf16 AMP | 193.1 | 5.2 | |
+| TensorRT fp16 | 99.5 | 10.1 | 1.9x |
+| TensorRT INT8 `awq-scale` | 82.6 | 12.1 | **2.3x** |
+| TensorRT INT8 plain | 72.7 | 13.8 | 2.6x |
+
+- **INT8 does pay off here**: with AWQ it is 1.2x faster than fp16, where it was slightly slower with the ViT-S. The ViT's MLPs go
+  from 21.4 to 11.9 ms. The attention products and the deformable attention stay fp16.
+- The DETR head takes about 3% of the time, so keeping it in fp16 costs almost nothing.
+- All 35 attention calls are fused, and the INT8 engines match their fake-quantized torch models. Check the mAP of a trained
+  model with `test_trt.py` before using INT8: plain INT8 broke the DINOv3 models above.
+- The INT8 conversion takes about 10 minutes with AWQ. The INT8 engine files are large (about 5 GB against 1.7 GB for fp16).
 
 ### RTX PRO 6000 Blackwell (TensorRT 11.4, first version of this package)
 

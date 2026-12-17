@@ -91,6 +91,59 @@ def test_awq_scale_keeps_float_model_and_fixes_outlier_channel() -> None:
     assert _quant_err(model, batches) < 0.2 * err_before
 
 
+def test_awq_scale_survives_a_spike_outside_the_search_batches() -> None:
+    """An input channel silent in the searched batch and large in a later calibration image."""
+    torch.manual_seed(0)
+    batches = _batches()
+    for x in batches[:3]:
+        x[:, 2] *= 1e-4
+    errors = []
+    for range_batches in (None, batches):
+        torch.manual_seed(0)
+        model = prec.quantize(TinyNet().eval(), 'int8', batches, exclude=())
+        refine(
+            model, batches[:1], ('awq-scale',),
+            recalibrate=lambda m: prec._recalibrate_inputs(m, lambda n: [n(x) for x in batches]),
+            range_batches=range_batches,
+        )  # fmt: skip
+        errors.append(_quant_err(model, batches))
+    assert errors[1] < 1e-3 and errors[0] > 0.05, errors
+
+
+def test_single_output_layers_can_be_refined() -> None:
+    """ModelOpt stores the weight range of a layer with one output as a scalar."""
+
+    class Score(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(8, 1)
+
+        def _forward(self, x: Tensor) -> Tensor:
+            return self.fc(x)
+
+        forward = _forward
+
+    torch.manual_seed(0)
+    batches = [torch.randn(64, 8) * torch.tensor([100.0] + [1.0] * 7) for _ in range(2)]
+    net = Score().eval()
+    net.fc.weight.data[:, 0] /= 100
+    model = prec.quantize(net, 'int8', batches, exclude=(), algos=('awq-scale', 'awq-clip'))
+    assert pre_scale(quant_layers(model)[0]) is not None
+    assert _quant_err(model, batches) < 1e-3
+
+
+def test_zero_biases_are_dropped_without_changing_the_model() -> None:
+    torch.manual_seed(0)
+    model = TinyNet().eval()
+    model.conv2.bias.data.zero_()
+    x = _batches(1)[0]
+    with torch.no_grad():
+        expected = model(x)
+        assert prec.drop_zero_biases(model) == 1
+        assert model.conv2.bias is None and model.conv1.bias is not None
+        torch.testing.assert_close(model(x), expected)
+
+
 def test_awq_clip_only_shrinks_ranges_and_never_raises_layer_error() -> None:
     model, batches = _quantized()
     before = {layer.name: layer.weight_quantizer.amax.clone() for layer in quant_layers(model)}

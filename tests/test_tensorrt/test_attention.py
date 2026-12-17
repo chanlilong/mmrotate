@@ -23,6 +23,8 @@ from mmrotate.tensorrt.attention import (
     sdpa_fused,
     upgrade_attention_nodes,
 )
+from mmrotate.tensorrt.export import export_onnx
+from mmrotate.tensorrt.export_patches import export_mode
 from mmrotate.tensorrt.verify import raw_output_errors
 
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
@@ -98,6 +100,25 @@ def test_exporter_follows_the_plan_and_validates_it() -> None:
         AttentionExporter([])
     with pytest.raises(NotImplementedError):
         AttentionExporter('fused')(q, k, v, is_causal=True)
+
+
+def test_export_follows_the_plan_after_an_interrupted_forward(
+    tiny_detector: Callable[..., nn.Module], tmp_path: Path
+) -> None:
+    """AWQ and GPTQ stop forward passes halfway, which must not shift the plan."""
+    onnx = pytest.importorskip('onnx')
+    model = tiny_detector('radio')
+    file = tmp_path / 'm.onnx'
+    with export_mode(model, attention=['legacy', 'fused', 'fused', 'fused']):
+        F.scaled_dot_product_attention(*_qkv())  # the only call of an interrupted forward
+        export_onnx(model, file, (1, 3, 128, 128))
+    blocks = [n.name for n in onnx.load(file).graph.node if n.op_type == 'Attention']
+    assert len(blocks) == 3 and not any('blocks.0/' in name for name in blocks), blocks
+    with (
+        export_mode(model, attention=['legacy', 'fused', 'fused']),
+        pytest.raises(RuntimeError, match='do not fit the plan'),
+    ):
+        export_onnx(model, file, (1, 3, 128, 128))
 
 
 def test_patch_sdpa_is_undone() -> None:

@@ -172,12 +172,12 @@ def test_plugin_engine_matches_torch(
     pytest.importorskip('tensorrt')
     pytest.importorskip('triton')
     from mmrotate.tensorrt import init_trt_detector
-    from mmrotate.tensorrt.export_patches import has_msda
+    from mmrotate.tensorrt.export_patches import has_plugin_ops
     from mmrotate.tensorrt.verify import raw_output_errors
 
     torch.backends.cudnn.allow_tf32 = False
     model = tiny_detector('comer', 'cuda')
-    assert has_msda(model)
+    assert has_plugin_ops(model)
     num_msda = sum(type(m).__name__ == 'MSDeformAttn' for m in model.modules())
     shape = (2, 3, 128, 128)
     meta = convert_tiny(model, 'comer', tmp_path, shape, precision=precision, plugins=plugins)

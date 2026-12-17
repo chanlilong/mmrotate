@@ -38,6 +38,7 @@ def refine(
     algos: Sequence[str] = (),
     exclude_budget: float | None = None,
     recalibrate: Callable[[nn.Module], None] | None = None,
+    range_batches: Sequence[Tensor] | None = None,
 ) -> dict:
     """Refine an 8-bit quantized, calibrated model in place.
 
@@ -58,6 +59,8 @@ def refine(
         exclude_budget: Output noise budget of the automatic exclusion
             (``None``: keep every layer quantized).
         recalibrate: Re-runs the activation calibration of ``model``.
+        range_batches: All calibration batches, for AWQ's channel ranges
+            (default: ``batches``).
 
     Returns:
         A JSON-able report of what each step did.
@@ -68,7 +71,11 @@ def refine(
     originals = {layer.name: layer.module.weight.detach().clone() for layer in quant_layers(model)}
     report: dict = dict(layers=len(originals))
     if 'awq-scale' in algos:
-        scaled = [r for r in awq_scale(model, batches) if r['alpha'] is not None]
+        scaled = [
+            r
+            for r in awq_scale(model, batches, range_batches=range_batches)
+            if r['alpha'] is not None
+        ]
         report['awq_scale'] = dict(scaled=len(scaled), layers=[r['layer'] for r in scaled])
         if recalibrate is not None:
             recalibrate(model)
