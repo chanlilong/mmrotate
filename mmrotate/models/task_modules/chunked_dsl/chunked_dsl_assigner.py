@@ -139,6 +139,19 @@ class ChunkedDynamicSoftLabelAssigner(DynamicSoftLabelAssigner):
         max_overlaps[valid_mask] = matched_pred_ious
         return AssignResult(num_gt, assigned_gt_inds, max_overlaps, labels=assigned_labels)
 
+    def dynamic_ks(self, pairwise_ious: Tensor, num_priors: int) -> Tensor:
+        """Positives per GT: the sum of its ``topk`` best IoUs, at least ``min_dynamic_k``.
+
+        Args:
+            pairwise_ious (Tensor): ``(num_candidates, num_gt)`` IoUs.
+            num_priors (int): All priors, candidates or not (for subclasses).
+        """
+        candidate_topk = min(self.topk, pairwise_ious.size(0))
+        topk_ious, _ = torch.topk(pairwise_ious, candidate_topk, dim=0)
+        return torch.clamp(
+            topk_ious.sum(0).int(), min=self.min_dynamic_k, max=pairwise_ious.size(0)
+        )
+
     def dynamic_k_matching(
         self, cost: Tensor, pairwise_ious: Tensor, num_gt: int, valid_mask: Tensor
     ) -> tuple[Tensor, Tensor]:
@@ -152,12 +165,8 @@ class ChunkedDynamicSoftLabelAssigner(DynamicSoftLabelAssigner):
         mmdet's per-GT ``topk``, so the result is mmdet's in every case.
         """
         matching_matrix = torch.zeros_like(cost, dtype=torch.uint8)
-        # select candidate topk ious for dynamic-k calculation
         num_priors = cost.size(0)
-        candidate_topk = min(self.topk, pairwise_ious.size(0))
-        topk_ious, _ = torch.topk(pairwise_ious, candidate_topk, dim=0)
-        # calculate dynamic k for each gt
-        dynamic_ks = torch.clamp(topk_ious.sum(0).int(), min=self.min_dynamic_k, max=num_priors)
+        dynamic_ks = self.dynamic_ks(pairwise_ious, valid_mask.numel())
 
         # One more row than the largest k, to see a tie at the cut.
         rows = min(int(dynamic_ks.max()) + 1, num_priors)
@@ -171,7 +180,7 @@ class ChunkedDynamicSoftLabelAssigner(DynamicSoftLabelAssigner):
         for g in tie.nonzero().flatten().tolist():
             _, tie_idx = torch.topk(cost[:, g], k=dynamic_ks[g], largest=False)
             matching_matrix[:, g][tie_idx] = 1
-        del topk_ious, values, pos_idx, take
+        del values, pos_idx, take
 
         prior_match_gt_mask = matching_matrix.sum(1) > 1
         if prior_match_gt_mask.sum() > 0:

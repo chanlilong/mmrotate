@@ -23,11 +23,22 @@ in `work_dirs/soda_dinov3/false_alarms.md` and `fppi_recall.png`.
 | ConvNeXt-T (2 seeds) | 36.0 | 74.0 | 30.3 | 11.8 | 28.0 | 44.1 | 38.0 | 33.0 | 26.0 | 37.9 |
 | ConvNeXt-T + DCFL | 37.2 | 74.3 | 32.1 | 12.1 | 29.0 | 46.0 | 41.4 | 28.6 | 32.8 | 40.5 |
 | CoMer, no injector | 37.0 | 75.5 | 31.5 | 11.9 | 28.4 | 44.1 | 40.2 | 34.0 | 32.1 | 38.8 |
-| **CoMer** | **38.4** | 77.3 | **33.3** | 13.4 | 29.7 | 47.7 | 41.7 | **36.4** | 31.7 | 39.0 |
-| CoMer + LoRA | 38.2 | **77.7** | 32.8 | **13.8** | **30.6** | 47.7 | 39.8 | 35.8 | **33.8** | 38.3 |
+| CoMer | 38.4 | 77.3 | 33.3 | 13.4 | 29.7 | 47.7 | 41.7 | 36.4 | 31.7 | 39.0 |
+| CoMer + LoRA | 38.2 | **77.7** | 32.8 | 13.8 | 30.6 | 47.7 | 39.8 | 35.8 | 33.8 | 38.3 |
 | CoMer + NWD-RKA | 35.6 | 73.9 | 29.2 | 12.3 | 26.7 | 44.1 | 39.6 | 30.9 | 25.2 | 36.4 |
-| **CoMer + NWD-DSL-RKA** | **38.4** | 77.6 | 32.9 | 13.3 | 29.9 | **47.9** | 40.5 | 36.3 | 33.2 | **39.6** |
-| CoMer + DCFL | 37.0 | 75.3 | 30.9 | 12.6 | 28.7 | 45.6 | **41.9** | 29.3 | 33.1 | 38.5 |
+| CoMer + NWD-DSL-RKA | 38.4 | 77.6 | 32.9 | 13.3 | 29.9 | 47.9 | 40.5 | 36.3 | 33.2 | 39.6 |
+| CoMer + DCFL | 37.0 | 75.3 | 30.9 | 12.6 | 28.7 | 45.6 | 41.9 | 29.3 | 33.1 | 38.5 |
+| Fast CoMer | 38.1 | 77.0 | 32.9 | 12.8 | 29.0 | 48.0 | 40.6 | – | – | 39.1 |
+| Fast CoMer + RiO-DETRv2 (NMS-free) | 37.5 | 73.3 | 33.9 | 13.1 | 29.9 | 46.9 | 40.5 | 37.3 | 34.5 | 37.6 |
+| Fast CoMer + RiO-DETRv2, NMS 0.1 added | 37.9 | 75.4 | 33.5 | 13.1 | 30.0 | 47.8 | 41.6 | 37.7 | 33.0 | – |
+| **Fast CoMer + Dynamic DETR decoder (NMS-free)** | **40.3** | 77.3 | **37.4** | **14.3** | **31.7** | **50.0** | **43.9** | **38.0** | **37.6** | **40.8** |
+| Fast CoMer + Dynamic DETR decoder, NMS 0.1 added | 39.8 | 76.9 | 36.7 | 14.2 | 31.4 | 48.4 | 43.7 | 37.7 | 35.3 | – |
+
+The last five rows use the faster CoMer recipe
+([`tov-exactvit`](../../mmrotate/models/backbones/comer_fast/COMER_FAST.md)), so the baseline for the two
+query-based detectors is the Fast CoMer row (RTMDet with DSL). They have no `nms_pre` cap, and their neck has 256
+channels against RTMDet's 128. See [RiO-DETRv2](#rio-detrv2-a-query-based-detector-on-the-same-backbone) and
+[Dynamic DETR](#dynamic-detr-decoder-the-best-run-so-far).
 
 - **H1 (CoMer > ViTDet): yes, by a wide margin.** +20.9 mAP, and eS goes from 1.2 to 13.4. LoRA closes most of
   ViTDet's gap (33.7) but not all of it.
@@ -53,7 +64,7 @@ in `work_dirs/soda_dinov3/false_alarms.md` and `fppi_recall.png`.
 
 - **NWD-RKA loses 2.8 mAP**, most of it at AP75 (−4.1), on small vehicles (−5.5) and on large vehicles (−6.5).
   A fixed, prediction-agnostic top-9 picks priors that are close in NWD but poorly placed for elongated boxes.
-- **NWD-DSL-RKA ties the baseline** on test (38.4) and is the best val_mini run (39.6). DSL's prediction-aware cost
+- **NWD-DSL-RKA ties the baseline** on test (38.4) and has the best val_mini of the RTMDet runs (39.6). DSL's cost
   repairs what RKA breaks, and the NWD extras add slightly more large-vehicle AP (+1.5).
 - **DCFL: a test-setting artefact first, then a small loss on CoMer and a large gain on ConvNeXt-T.**
   - With the config test settings it drops 7.1 AP on small vehicles (63% of the test objects). That drop is the
@@ -64,6 +75,81 @@ in `work_dirs/soda_dinov3/false_alarms.md` and `fppi_recall.png`.
 - **DCFL needs the torchvision DCN.** With the mmcv `modulated_deform_conv2d` (mmcv 2.2.0, torch 2.14, Blackwell)
   the head never trained: val mAP was 0 after 2 epochs, with a flat box loss. Single forward and backward passes of
   the two backends agree, so the unit tests don't catch it. `dcfl/layers.py` now defaults to torchvision.
+
+### RiO-DETRv2: a query-based detector on the same backbone
+
+[RiO-DETRv2](https://github.com/RicePasteM/RiO-DETRv2)-M predicts up to 1,000 boxes per patch from queries placed
+at the most confident locations. It is trained one-to-one, so it is meant to need no NMS.
+Config: `configs/rio_detr/vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda.yaml`, with the same data, 6 epochs,
+batch size and EMA as the runs above. The NMS rows apply rotated NMS at IoU 0.1, the RTMDet runs' setting, to the
+saved test predictions of the same checkpoint. One seed.
+
+- **It does not beat the dense detectors.** It is 0.6 mAP behind RTMDet on the same backbone recipe (37.5 vs 38.1),
+  and 0.2 behind with NMS (37.9), which is close to the seed noise.
+- **Boxes are tight, ranking is the weak point.** Its AP75 (33.9) and large-vehicle AP (34.5) are above every RTMDet
+  run in the table, but its AP50 is 3.7 below the same-backbone RTMDet.
+- **It is not really NMS-free after 6 epochs.** At its best-F1 threshold, 35% of its false positives are second boxes
+  on an object it already found. NMS removes them: AP50 +2.0, and 40% fewer false positives at 70% recall (3.00 → 1.80
+  per patch). It costs 0.5 AP75 and 1.5 large-vehicle AP.
+- **The small-vehicle lead is mostly a test-setting effect.** CoMer's 36.4 rises to 37.8 with dense-safe settings
+  ([below](#re-test-with-dense-safe-test-settings)), level with RiO-DETRv2 + NMS (37.7). The large-vehicle lead
+  (34.5, against 33.8 for CoMer + LoRA) is small and only holds without NMS.
+- **Training length:** val_mini mAP per epoch was 19.6 / 28.6 / 34.0 / 35.9 / 37.1 / 37.6. Its authors train for
+  72–160 epochs, so it may gain more from a longer schedule than RTMDet does; not tested.
+
+### Dynamic DETR decoder: the best run so far
+
+The RiO-DETRv2 run with one change: its 3-layer deformable-attention decoder is replaced by Dynamic DETR's 6-stage
+decoder, in which every query pools a rotated 7×7 region and filters it with its own weights. Starting boxes, matching,
+losses, denoising, neck and schedule are RiO-DETRv2's. Dynamic DETR's own 6-layer encoder is left out, because it
+raised the training step from 1.35 s to 2.44 s; that version was stopped in its first epoch, so its accuracy is
+unknown.
+Config: `configs/dynamic_detr/vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda.yaml`. One seed.
+
+- **Best mAP here: 40.3**, +2.7 over RiO-DETRv2 and +2.2 over RTMDet on the same backbone recipe. It is ahead of both
+  in every size bin. The best RTMDet runs reach 38.5 with dense-safe settings.
+- **The gain is in tight boxes.** AP75 is 37.4, against 33.9 for RiO-DETRv2 and 32.9 for RTMDet. AP50 (77.3) is level
+  with RTMDet's (77.0). Large vehicles gain 3.1 AP over RiO-DETRv2.
+- **It does not need NMS for AP, but NMS cuts false alarms.** 16.5% of its false positives at best F1 are duplicates,
+  against 35% for RiO-DETRv2. NMS costs 0.5 mAP and 2.2 large-vehicle AP, and lowers the false positives at 70% recall
+  from 2.28 to 1.84 per patch.
+- **It still makes more false alarms than RTMDet on CoMer** (1.38–1.50 at 70% recall). See
+  [False alarms](#false-alarms).
+- **Cost:** 6.3 h for 6 epochs with validation on an RTX 3090, against 3.9 h for RiO-DETRv2. A test batch of 8 patches
+  takes 0.71 s against 0.52 s.
+- **Training length:** val_mini mAP per epoch was 23.1 / 31.2 / 36.9 / 39.3 / 40.6 / 40.8, ahead of RiO-DETRv2 in every
+  epoch and nearly flat at the end.
+- **Not fully separated:** the decoder is also deeper (6 stages against 3), wider (feed-forward 2048 against 1024) and
+  far larger (130 M parameters against 4 M, mostly the layers that make each query's filter) than RiO-DETRv2's. Depth
+  alone does not explain the gain: the output of stage 3 already scores 40.0 (next section). Size may: those 3 stages
+  still have 65 M parameters.
+
+#### How many decoder stages are needed: 3 or 4
+
+Every stage outputs its own boxes and scores, so one trained model can be read out after each stage. This is the
+6-stage checkpoint above on the full test split, with no retraining. Row 0 is the starting boxes, before any decoder
+stage. Speed is for a model built with that many stages, on an RTX 3090 with synthetic batches of 8 patches and 200
+objects per patch; the forward pass leaves out data loading.
+
+| Stages | mAP | AP50 | AP75 | small / large vehicle | FPPI at 70 / 80% recall | duplicates among FPs | decoder parameters | training step | forward pass |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 32.3 | 73.9 | 20.7 | 29.2 / 23.5 | 3.38 / 11.17 | 9% | – | – | – |
+| 1 | 36.4 | 73.3 | 30.9 | 34.0 / 30.0 | 4.11 / 10.56 | 23% | – | – | – |
+| 2 | 39.4 | 76.5 | 36.0 | 36.9 / 35.5 | 2.61 / 7.09 | 18% | 44 M | 0.97 s | 220 ms |
+| **3** | **40.0** | 76.9 | 37.2 | 37.7 / 36.2 | 2.33 / 6.22 | 18% | 65 M | 1.09 s | 235 ms |
+| **4** | **40.3** | 77.3 | 37.6 | 38.0 / 37.5 | 2.31 / 6.30 | 17% | 87 M | 1.21 s | 253 ms |
+| 5 | 40.4 | 77.4 | 37.7 | 38.2 / 37.8 | 2.24 / 6.37 | 17% | 109 M | 1.32 s | 265 ms |
+| 6 | 40.3 | 77.3 | 37.5 | 38.0 / 37.6 | 2.27 / 6.72 | 17% | 130 M | 1.43 s | 280 ms |
+| RiO-DETRv2 (3 layers) | 37.5 | 73.3 | 33.9 | 37.3 / 34.5 | 3.00 / 7.50 | 35% | 4 M | 0.90 s | 202 ms |
+
+- **Stages 1 and 2 do most of the work**, mainly by tightening the boxes: AP75 goes from 20.7 to 36.0.
+- **Stage 3 adds 0.6 mAP and stage 4 adds 0.3**, the latter mostly on large vehicles (+1.4). Stages 5 and 6 change mAP by
+  0.1 or less.
+- **Fewer stages save training time, less so at test time.** Against 6 stages, 4 stages cut the training step by 16% and
+  the forward pass by 10%; 3 stages cut them by 24% and 16%.
+- **Caveat:** stages 1–3 were trained together with the later ones, and learned from the last one through distillation.
+  They also lack the angle-certainty score correction, which only the last stage has. A model trained with 3 or 4
+  stages from the start may score differently; that run has not been done.
 
 ### Why the NWD assigners don't beat DSL
 
@@ -144,17 +230,33 @@ patch, over all 30,974 test patches, 16,310 of them without objects.
 | ConvNeXt-T | 83.1 | 57.1 | 1.24 | 2.76 | 12.0 | 80.6 / 70.3 | 72 |
 | ConvNeXt-T + DCFL | 74.2 | 55.0 | 1.64 | 5.89 | – | 80.7 / 64.2 | 76 |
 | CoMer | 86.2 | **66.2** | **0.59** | 1.40 | 4.54 | **84.8** / 74.7 | 76 |
-| CoMer + LoRA | 86.5 | 66.1 | 0.62 | **1.38** | **4.05** | 84.4 / **75.6** | 76 |
-| CoMer + NWD-DSL-RKA | **86.6** | 65.7 | 0.64 | 1.41 | 4.24 | 84.2 / 75.4 | 78 |
+| CoMer + LoRA | 86.5 | 66.1 | 0.62 | **1.38** | **4.05** | 84.4 / 75.6 | 76 |
+| CoMer + NWD-DSL-RKA | 86.6 | 65.7 | 0.64 | 1.41 | 4.24 | 84.2 / 75.4 | 78 |
 | CoMer + NWD-RKA | 78.8 | 60.5 | 0.95 | 2.88 | – | 83.1 / 68.2 | 70 |
 | CoMer + DCFL | 75.3 | 58.8 | 1.13 | 4.06 | – | 83.3 / 65.9 | 78 |
 | ViTDet + LoRA | 79.4 | 59.6 | 1.03 | 2.67 | – | 83.1 / 68.9 | 63 |
+| Fast CoMer | – | – | – | 1.50 | – | – | – |
+| Fast CoMer + RiO-DETRv2 (NMS-free) | **91.1** | 55.7 | 1.39 | 3.00 | 7.50 | 77.6 / 71.9 | 52 (+ 35 duplicates) |
+| Fast CoMer + RiO-DETRv2, NMS 0.1 added | 87.0 | 61.6 | 0.90 | 1.80 | 4.28 | 80.9 / **76.5** | 84 |
+| Fast CoMer + Dynamic DETR decoder (NMS-free) | 91.0 | 60.7 | 0.94 | 2.28 | 6.70 | 81.7 / 71.8 | 66 (+ 17 duplicates) |
+| Fast CoMer + Dynamic DETR decoder, NMS 0.1 added | 87.1 | 62.9 | 0.79 | 1.84 | 5.15 | 82.8 / 73.6 | 83 |
+
+Max recall counts detections with score ≥ 0.05 in every row. Only FPPI at 70% recall was recorded for the Fast
+CoMer run.
 
 - **CoMer, CoMer + LoRA and NWD-DSL-RKA are the cleanest.** At 70% recall they make about 1.4 false positives per
   patch, about half ConvNeXt-T's.
-- **Most false alarms are background:** 70–78% are detections with IoU < 0.1 to every object. Localisation errors
-  (same class, IoU 0.1–0.5) are 11–16%, and class confusion 7–15% (worst for ConvNeXt-T and NWD-RKA). There are no
-  duplicates, because NMS at IoU 0.1 removes them.
+- **RiO-DETRv2 makes more false alarms than the DSL runs on CoMer at 60–70% recall:** 3.00 per patch at 70% recall
+  without NMS and 1.80 with it, against 1.38–1.50. At 80% recall, with NMS, it catches up (4.28 against 4.05–4.54).
+  On patches without objects it makes 0.59 (NMS-free) or 0.93 (with NMS) false positives at its best-F1 threshold.
+- **The Dynamic DETR decoder has the best mAP but not the fewest false alarms.** Without NMS it makes 2.28 per patch at
+  70% recall, fewer than RiO-DETRv2 (3.00) but about 50% more than the DSL runs on CoMer. NMS brings it to 1.84, level
+  with RiO-DETRv2 + NMS (1.80), and at 80% recall it is worse than that run (5.15 against 4.28). Its mAP lead comes from
+  tighter boxes, which this table, at IoU 0.5, does not reward. On patches without objects it makes 0.65 (NMS-free) or
+  0.79 (with NMS) false positives at its best-F1 threshold.
+- **Most false alarms of the RTMDet runs are background:** 70–78% are detections with IoU < 0.1 to every
+  object. Localisation errors (same class, IoU 0.1–0.5) are 11–16%, and class confusion 7–15% (worst for ConvNeXt-T
+  and NWD-RKA). There are no duplicates, because NMS at IoU 0.1 removes them.
 - **ViTDet's false alarms are mostly localisation errors** (63%, or 26% with LoRA). Its boxes are found but badly
   placed.
 - **NWD-RKA:** large-vehicle precision drops to 37.5% (7,042 FP), against 55–64% for the other CoMer runs.
@@ -169,12 +271,20 @@ patch, over all 30,974 test patches, 16,310 of them without objects.
 
 Recall over all detections (score ≥ 0.05), by number of objects in the test patch:
 
-| objects / patch | patches | CoMer | NWD-DSL-RKA | CoMer + DCFL | ConvNeXt-T + DCFL | DCFL detections / patch |
-|---|---|---|---|---|---|---|
-| 1–49 | 12,422 | 89.2 | 89.6 | 89.5 | 90.3 | 51 |
-| 50–199 | 1,670 | 87.4 | 87.6 | 86.3 | 86.4 | 207 |
-| 200–499 | 455 | 85.9 | 86.3 | 71.8 | 71.6 | 304 |
-| ≥ 500 | 117 | 80.9 | 81.8 | **44.6** | **37.6** | 460 (CoMer: 781) |
+| objects / patch | patches | CoMer | NWD-DSL-RKA | CoMer + DCFL | ConvNeXt-T + DCFL | RiO-DETRv2 | RiO-DETRv2 + NMS | Dynamic DETR | Dynamic DETR + NMS | DCFL detections / patch |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1–49 | 12,422 | 89.2 | 89.6 | 89.5 | 90.3 | 94.1 | 89.4 | 93.9 | 89.6 | 51 |
+| 50–199 | 1,670 | 87.4 | 87.6 | 86.3 | 86.4 | 93.9 | 88.3 | 93.6 | 89.0 | 207 |
+| 200–499 | 455 | 85.9 | 86.3 | 71.8 | 71.6 | 92.0 | 88.0 | 92.2 | 88.2 | 304 |
+| ≥ 500 | 117 | 80.9 | 81.8 | **44.6** | **37.6** | 81.5 | 80.4 | 81.2 | 79.0 | 460 (CoMer: 781) |
+
+The Dynamic DETR decoder finds almost the same share as RiO-DETRv2 in every bucket, with slightly fewer boxes (229 and
+797 per patch in the first two). Both share the limit of 1,000 queries, which caps them in the densest patches.
+
+RiO-DETRv2 (on Fast CoMer) finds more objects than RTMDet in all but the densest patches, but outputs far more boxes:
+262 per patch in the 1–49 bucket and 826 in the 50–199 bucket. With NMS its recall is within about
+2 points of the DSL runs in every bucket. At ≥ 500 objects, without NMS, it always outputs all 1,000 boxes, for about
+820 objects per patch.
 
 Up to about 200 objects per patch, DCFL matches the baselines. In car parks it outputs about 460 boxes for about
 820 objects. Since small vehicles are 63% of the objects, this one failure explains DCFL's small-vehicle AP and its
@@ -426,6 +536,8 @@ Everything except the feature extractor:
 | `vits-dinov3-comer_rtmdet-p2-nwd-dsl-rka-6e-soda.yaml` | as CoMer | as CoMer, with the `RankingDynamicSoftLabelAssigner` (rotated-IoU DSL plus 3 NWD-ranked extra candidates per GT, C = 16.6) |
 | `vits-dinov3-comer_rtmdet-p2-dcfl-6e-soda.yaml` | as CoMer | as CoMer, with DCFL: `RotatedRTMDetSepBNDCFLHead` (dilated conv + DCNv2 tower, DCN-shifted priors) and `C2FAssigner` (GJSD top-16, quality top-12, DGMM constraint; see `configs/dcfl/`) |
 | `convnext-t-dinov3_rtmdet-p2-dcfl-6e-soda.yaml` | as ConvNeXt-T | as ConvNeXt-T, with the same DCFL head and assigner as the CoMer DCFL run: DCFL on the CNN reference |
+| `../rio_detr/vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda.yaml` | DINOv3 ViT-S/16 (21.6M) | Fast CoMer (`tov-exactvit`), CSPNeXt-PAFPN at 256 channels, and the RiO-DETRv2-M head (`RotatedRiODETRHead`, 3 decoder layers, 1,000 queries) instead of RTMDet |
+| `../dynamic_detr/vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda.yaml` | DINOv3 ViT-S/16 (21.6M) | as the RiO-DETRv2 run, with Dynamic DETR's decoder (`RiODynamicDecoder`: 6 stages, rotated RoI pooling, one filter per query) |
 
 C is the mean √(wh) of the SODA-A train boxes, from `tools/analysis_tools/nwd_constant.py`.
 
@@ -474,6 +586,8 @@ tools/soda_dinov3/run_experiments.sh collect  # -> work_dirs/soda_dinov3/results
 # false alarms: test-split predictions (new runs dump them in their test step), then the FP report
 tools/soda_dinov3/run_experiments.sh dump <config> [seed]   # -> <run>/preds_test.pkl
 tools/soda_dinov3/run_experiments.sh falsealarms            # -> false_alarms.md / .json, fppi_recall.png
+# accuracy and false alarms after each decoder stage of a trained Dynamic DETR (run inside the image)
+python tools/dynamic_detr/eval_stages.py <config> <checkpoint> --split test --out stages.json
 ```
 
 Each step runs in `mmrotate-dev:2026.10.24` and skips runs that already have test metrics. Tests:

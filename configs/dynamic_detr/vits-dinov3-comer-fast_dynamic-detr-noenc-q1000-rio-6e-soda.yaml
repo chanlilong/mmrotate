@@ -1,0 +1,16 @@
+# vits-dinov3-comer-fast_dynamic-detr-q1000-rio-6e-soda.yaml without the 6-layer dynamic encoder:
+# the decoder reads the CSPNeXtPAFPN maps directly, as RiO-DETRv2 does here. The only difference
+# from the RiO-DETRv2 config is the decoder, so the two runs compare rotated RoI pooling and
+# per-query filters (6 stages) with deformable attention (3 layers).
+_base_: ../rio_detr/vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda.yaml
+
+model:
+  bbox_head:
+    decoder:
+      _delete_: true
+      type: RiODynamicDecoder
+      num_layers: 6
+      num_heads: 4
+      feedforward_channels: 2048
+      dropout: 0.1
+      with_cp: true  # fits 24 GB at batch 8; exact, only slower

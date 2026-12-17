@@ -1,0 +1,46 @@
+# RiO-DETRv2-M's decoder and losses (arXiv 2610.29159) with 1000 queries, on the frozen DINOv3
+# ViT-S/16 + fast CoMer backbone (the tov-exactvit recipe, full width). Data, backbone, neck
+# type, EMA, bf16 and the 6-epoch schedule are those of the RTMDet runs it is compared with; the
+# head, its learning rate and weight decay and the gradient clip are RiO-DETRv2's.
+# See README.md for the differences from the original.
+_base_: ../comer_fast/vits-dinov3-comer-fast-tov-exactvit_rtmdet-p2-nwd-dsl-rka-6e-soda.yaml
+
+model:
+  type: mmdet.SingleStageDetector
+  backbone: {with_cp: true}  # fits 24 GB at batch 8; exact, only slower
+  neck:
+    # The baselines' neck and P2-P5 levels, with 256 output channels instead of 128. The
+    # original has a HybridEncoder on P3-P5.
+    type: mmdet.CSPNeXtPAFPN
+    in_channels: [384, 384, 384, 384]
+    out_channels: 256
+    num_csp_blocks: 1
+    expand_ratio: 0.5
+    norm_cfg: {type: BN}
+    act_cfg: {type: SiLU, inplace: true}
+  bbox_head:
+    _delete_: true
+    type: RotatedRiODETRHead
+    num_classes: 9
+    num_queries: 1000
+    in_channels: 256
+    channels: 256
+    strides: [4, 8, 16, 32]
+    anchor_scale: 5.0
+    num_denoising: 100
+    decoder: {type: RiODeformableDecoder, num_layers: 3, num_heads: 8, num_points: 4, feedforward_channels: 1024}
+  train_cfg: {_delete_: true}
+  # One query per object: no NMS, the 1000 best scores are the detections.
+  test_cfg:
+    _delete_: true
+    score_thr: 0.0
+    nms: null
+    max_per_img: 1000
+    min_bbox_size: 0
+
+# Head at 1e-4 and weight decay 1e-4; the neck and the adapter keep the baselines' 4e-4 and 0.05.
+optim_wrapper:
+  paramwise_cfg:
+    custom_keys:
+      bbox_head: {lr_mult: 0.25, decay_mult: 0.002}
+  clip_grad: {max_norm: 0.1, norm_type: 2}

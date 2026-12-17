@@ -111,6 +111,16 @@ SNAPSHOTS: tuple[str, ...] = (
         'vits-dinov3-comer-fast-tov_rtmdet-p2-6e-soda.yaml',
     ),
     *_folder(
+        'dynamic_detr',
+        'vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda.yaml',
+        'vits-dinov3-comer-fast_dynamic-detr-q1000-nwd-dsl-rka-mink3-6e-soda.yaml',
+        'vits-dinov3-comer-fast_dynamic-detr-q1000-rio-6e-soda.yaml',
+    ),
+    *_folder(
+        'rio_detr',
+        'vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda.yaml',
+    ),
+    *_folder(
         'nwd_rka',
         'oriented-rcnn-le90_r50_fpn_nwd-rka-1x_dota.py',
         'rotated-retinanet-rbox-le90_r50_fpn_nwd-rka-1x_dota.py',
@@ -136,7 +146,7 @@ FULL: frozenset[str] = frozenset(
 # legitimately differ in a fork the tests are merged into, so the drift check
 # only covers these.
 FORK_CONFIG_DIRS: frozenset[str] = frozenset(
-    {'cradio', 'dcfl', 'soda_dinov3', 'comer_lite', 'comer_fast', 'nwd_rka'}
+    {'cradio', 'dcfl', 'soda_dinov3', 'comer_lite', 'comer_fast', 'nwd_rka', 'dynamic_detr', 'rio_detr'}
 )
 
 
