@@ -19,6 +19,7 @@ from mmrotate.testing.frozen_configs import frozen_config
 from mmrotate.utils import register_all_modules
 
 CONFIG = 'dynamic_detr/vits-dinov3-comer-fast_dynamic-detr-q1000-rio-6e-soda.yaml'
+NO_ENCODER = 'dynamic_detr/vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda.yaml'
 STRIDES = (4, 8, 16, 32)
 DEVICES = ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason='needs CUDA'))]  # fmt: skip
@@ -100,3 +101,10 @@ def test_config_builds_the_detector_parts() -> None:
     assert isinstance(head.decoder, RiODynamicDecoder) and len(head.decoder.stages) == 6
     assert [n.type for n in cfg.neck] == ['mmdet.CSPNeXtPAFPN', 'DynamicEncoder']
     assert cfg.test_cfg.nms is None
+
+
+def test_config_without_encoder_only_drops_the_encoder() -> None:
+    full, plain = frozen_config(CONFIG).model, frozen_config(NO_ENCODER).model
+    assert plain.neck == full.neck[0]
+    assert plain.bbox_head == full.bbox_head
+    assert plain.test_cfg == full.test_cfg
