@@ -18,6 +18,7 @@ from mmrotate.registry import MODELS
 
 from .builder import compat_covers
 from .export import unflatten_outputs
+from .queries import is_query_head
 from .runtime import TRTEngine
 
 META_FILE = 'trt_meta.json'
@@ -61,6 +62,9 @@ class TRTSingleStageDetector(SingleStageDetector):
         bbox_head.update(train_cfg=train_cfg)
         bbox_head.update(test_cfg=test_cfg)
         self.bbox_head = MODELS.build(bbox_head)
+        if is_query_head(self.bbox_head):
+            # Its post-processing has no modules; the decoder can have over 100 M parameters.
+            self.bbox_head._modules.clear()
         self.train_cfg = train_cfg
         self.test_cfg = test_cfg
 
@@ -141,7 +145,16 @@ class TRTSingleStageDetector(SingleStageDetector):
         return batch_inputs
 
     def _forward(self, batch_inputs: Tensor, batch_data_samples: OptSampleList = None) -> tuple:
-        """Engine outputs, nested as ``bbox_head.forward`` returns them (fp32)."""
+        """Engine outputs in fp32, the input of ``bbox_head.predict_by_feat``.
+
+        Nested as ``bbox_head.forward`` returns them; for DETR heads the class logits and boxes
+        of ``bbox_head.final_outputs``.
+        """
+        outputs = self.raw_outputs(batch_inputs)
+        return outputs[:2] if is_query_head(self.bbox_head) else outputs
+
+    def raw_outputs(self, batch_inputs: Tensor) -> tuple:
+        """All engine outputs, see :func:`~mmrotate.tensorrt.queries.network_outputs`."""
         batch_inputs = self._pad_to_engine(batch_inputs)
         engine_bs = self.engine.input_shape()[0]
         num = batch_inputs.shape[0]
@@ -151,7 +164,8 @@ class TRTSingleStageDetector(SingleStageDetector):
             real = chunk.shape[0]
             if real < engine_bs:
                 chunk = F.pad(chunk, (0, 0, 0, 0, 0, 0, 0, engine_bs - real))
-            chunks.append([out[:real].float() for out in self.engine(chunk)])
+            outs = [out[:real] for out in self.engine(chunk)]
+            chunks.append([out.float() if out.is_floating_point() else out for out in outs])
         leaves = [
             torch.cat(outs) if len(outs) > 1 else outs[0] for outs in zip(*chunks, strict=True)
         ]

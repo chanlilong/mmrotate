@@ -23,6 +23,9 @@ only, so no model file changes and the weights stay the same:
   under autocast with an fp32 softmax between low-precision matmuls, which
   TensorRT does not fuse, and its fp16 logits overflow on DINOv3 ViTs (q / k
   activations of ~2000).
+- ``nn.MultiheadAttention`` (DETR decoders): its inference fast path is switched off, because it
+  does not go through ``F.scaled_dot_product_attention``.
+- The query-based heads: see :mod:`~mmrotate.tensorrt.detr_patches`.
 """
 
 import types
@@ -45,9 +48,23 @@ def _is_msda(module: nn.Module) -> bool:
     return isinstance(module, MSDeformAttn)
 
 
-def has_msda(model: nn.Module) -> bool:
-    """Whether ``model`` contains ViT-CoMer deformable attention."""
-    return any(_is_msda(module) for module in model.modules())
+def has_plugin_ops(model: nn.Module) -> bool:
+    """Whether ``model`` has modules that TensorRT runs as plugins (``--msda aot`` / ``jit``):
+    deformable attention (ViT-CoMer, RiO-DETRv2) or rotated RoI pooling (Dynamic DETR)."""
+    from .detr_patches import PLUGIN_MODULES
+
+    return any(_is_msda(m) or isinstance(m, PLUGIN_MODULES) for m in model.modules())
+
+
+@contextmanager
+def mha_slow_path() -> Iterator[None]:
+    """Make ``nn.MultiheadAttention`` call ``F.scaled_dot_product_attention`` in inference too."""
+    enabled = torch.backends.mha.get_fastpath_enabled()
+    torch.backends.mha.set_fastpath_enabled(False)
+    try:
+        yield
+    finally:
+        torch.backends.mha.set_fastpath_enabled(enabled)
 
 
 def _is_dcfl_dcn(module: nn.Module) -> bool:
@@ -116,14 +133,18 @@ def export_mode(
             call, or one per call in call order (see
             :func:`~mmrotate.tensorrt.attention.resolve_attention`). ``None``
             leaves torch's own decomposition.
-        msda: ``'plugin'`` exports ``MSDeformAttn`` as the ``MSDAFused`` custom
-            op (needs CUDA and Triton), ``'gridsample'`` as ``grid_sample``.
+        msda: ``'plugin'`` exports deformable attention and rotated RoI pooling
+            as custom ops (needs CUDA and Triton), ``'gridsample'`` as
+            ``grid_sample``.
     """
     if msda not in MSDA_EXPORTS:
         raise ValueError(f'Unknown MSDA export {msda!r}; choose from {MSDA_EXPORTS}')
     undo: list[Callable[[], None]] = []
     patched: list[str] = []
+    from .detr_patches import detr_export_mode
+
     with ExitStack() as stack:
+        stack.enter_context(mha_slow_path())
         if attention is not None:
             stack.enter_context(patch_sdpa(AttentionExporter(attention)))
         has_msda = False
@@ -168,6 +189,7 @@ def export_mode(
             from .plugins.msda import export_msda_as_plugin
 
             stack.enter_context(export_msda_as_plugin())
+        patched += stack.enter_context(detr_export_mode(model, msda == 'plugin'))
         try:
             yield patched
         finally:

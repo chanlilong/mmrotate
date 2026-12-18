@@ -10,7 +10,7 @@ load as a ``TRTSingleStageDetector``::
         [--attention auto|fused|fused-fp32acc|legacy] [--msda auto|aot|jit|gridsample] \\
         [--verify 16] [--cfg-options test_dataloader.dataset.data_root=...]
 
-See ``mmrotate/tensorrt/TENSORRT.md``.
+See ``docs/en/user_guides/TENSORRT.md``.
 """
 
 import argparse
@@ -21,6 +21,7 @@ import logging
 import shutil
 import time
 import warnings
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,11 +47,18 @@ from mmrotate.tensorrt.export import (
     INPUT_NAME,
     build_detector,
     export_onnx,
-    flatten_outputs,
     infer_input_shape,
 )
-from mmrotate.tensorrt.export_patches import export_mode, has_msda
+from mmrotate.tensorrt.export_patches import export_mode, has_plugin_ops
 from mmrotate.tensorrt.quant.sensitivity import output_noise
+from mmrotate.tensorrt.queries import (
+    float_leaves,
+    is_query_head,
+    network_outputs,
+    picks_locations,
+    picks_of,
+    reference_outputs,
+)
 from mmrotate.tensorrt.runtime import TRTEngine
 from mmrotate.tensorrt.verify import (
     detection_agreement,
@@ -94,8 +102,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         '--quant-exclude',
         nargs='*',
-        default=list(prec.DEFAULT_QUANT_EXCLUDE),
-        help='module name patterns (fnmatch) kept in high precision',
+        help='module name patterns (fnmatch) kept in high precision (default: '
+        f'{" ".join(prec.DEFAULT_QUANT_EXCLUDE)}, and {" ".join(prec.QUERY_HEAD_EXCLUDE)} for '
+        'DETR heads)',
     )
     parser.add_argument(
         '--quant-algo',
@@ -135,9 +144,9 @@ def parse_args() -> argparse.Namespace:
         '--msda',
         default='auto',
         choices=('auto', 'aot', 'jit', 'gridsample'),
-        help='ViT-CoMer deformable attention: the Triton kernel as a TensorRT plugin embedded '
-        'in the engine (aot) or called back in Python (jit), or grid_sample ONNX ops; auto '
-        'tries aot, then jit',
+        help='deformable attention (ViT-CoMer, RiO-DETRv2) and rotated RoI pooling (Dynamic '
+        'DETR): the Triton kernels as TensorRT plugins embedded in the engine (aot) or called '
+        'back in Python (jit), or grid_sample ONNX ops; auto tries aot, then jit',
     )
     parser.add_argument(
         '--hardware-compat',
@@ -210,14 +219,14 @@ def _torch_reference(model: torch.nn.Module, batches: list, device: str) -> tupl
     raw, dets = [], []
     for inputs, samples in batches:
         inputs = inputs.to(device)
-        raw.append(to_cpu(model._forward(inputs)))
+        raw.append(to_cpu(network_outputs(model, inputs)))
         results = model.predict(inputs, copy.deepcopy(samples))
         dets += [instances_to_dict(r.pred_instances) for r in results]
     return raw, dets
 
 
 def _leaves(raw: list) -> list[list[torch.Tensor]]:
-    return [[leaf.float().cpu() for leaf in flatten_outputs(outs)[0]] for outs in raw]
+    return [[leaf.float().cpu() for leaf in float_leaves(outs)] for outs in raw]
 
 
 @torch.no_grad()
@@ -228,6 +237,7 @@ def _verify(
     ref_dets: list,
     device: str,
     quant_raw: list | None = None,
+    pinned: Callable[[list], tuple[list, list | None]] | None = None,
 ) -> dict:
     """Compare the engine with the torch model on ``batches``.
 
@@ -236,16 +246,26 @@ def _verify(
     ``noise_torch_quantized`` is the same for the fake-quantized torch model
     (what quantization is expected to cost) and ``noise_vs_torch_quantized``
     measures the engine against that model (what TensorRT adds on top).
+
+    ``pinned`` is for detectors whose queries are picked by score: given the engine's picks, it
+    returns ``(ref_raw, quant_raw)`` of the torch models for the same queries.
+    ``same_queries`` is the share of the torch model's own picks that the engine picked too.
     """
     trt_model = init_trt_detector(out_dir, device)
-    errors, dets, raw = [], [], []
-    for (inputs, samples), ref in zip(batches, ref_raw, strict=True):
+    dets, raw = [], []
+    for inputs, samples in batches:
         inputs = inputs.to(device)
-        outs = trt_model._forward(inputs)
-        raw.append(to_cpu(outs))
-        errors.append(raw_output_errors(ref, outs))
+        raw.append(to_cpu(network_outputs(trt_model, inputs)))
         results = trt_model.predict(inputs, copy.deepcopy(samples))
         dets += [instances_to_dict(r.pred_instances) for r in results]
+    same_queries = None
+    if pinned is not None:
+        picks = [picks_of(outs) for outs in raw]
+        own = [picks_of(outs) for outs in ref_raw]
+        pairs = zip(torch.cat(own), torch.cat(picks), strict=True)
+        same_queries = float(torch.cat([torch.isin(a, b) for a, b in pairs]).float().mean())
+        ref_raw, quant_raw = pinned(picks)
+    errors = [raw_output_errors(ref, outs) for ref, outs in zip(ref_raw, raw, strict=True)]
     report = dict(
         images=len(ref_dets),
         finite=all(e['finite'] for e in errors),
@@ -253,6 +273,8 @@ def _verify(
         max_rel_err=max(e['max_rel_err'] for e in errors),
         noise=output_noise(_leaves(raw), _leaves(ref_raw)),
     )
+    if same_queries is not None:
+        report['same_queries'] = same_queries
     if quant_raw is not None:
         report['noise_torch_quantized'] = output_noise(_leaves(quant_raw), _leaves(ref_raw))
         report['noise_vs_torch_quantized'] = output_noise(_leaves(raw), _leaves(quant_raw))
@@ -320,6 +342,10 @@ def main() -> None:
     quant_raw = None
     quantized = args.precision in ('int8', 'fp8')
     quant_algos = [a for a in args.quant_algo.split(',') if a]
+    if args.quant_exclude is None:
+        args.quant_exclude = list(prec.DEFAULT_QUANT_EXCLUDE)
+        if is_query_head(model.bbox_head):
+            args.quant_exclude += prec.QUERY_HEAD_EXCLUDE
     if quantized:
         calib_batches = _collect(
             cfg, model, args.calib_split, args.calib_num, shape, args, shuffle=True
@@ -344,7 +370,10 @@ def main() -> None:
         attention_mode, model, [b[:2] for b in probe_batches[:1]], low_dtype
     )
     if quantized and any(form != 'legacy' for form in attention_plan):
-        if args.quant_auto_exclude is not None or args.quant_fp32_layers:
+        backbone_fused = any(
+            s['form'] != 'legacy' and s['part'] == 'backbone' for s in attention_stats
+        )
+        if backbone_fused and (args.quant_auto_exclude is not None or args.quant_fp32_layers):
             raise SystemExit(
                 '--quant-auto-exclude / --quant-fp32-layers do not work with fused attention: '
                 'the fp32-typed quantized layers leave TensorRT without an attention kernel and '
@@ -354,7 +383,7 @@ def main() -> None:
         calib['exclude'] = args.quant_exclude
         logger.info('Fused attention: %s kept unquantized', prec.FUSED_ATTENTION_EXCLUDE)
     msda = args.msda
-    if not has_msda(model):
+    if not has_plugin_ops(model):
         msda = 'gridsample'
     elif msda == 'auto':
         msda = 'aot'
@@ -363,12 +392,12 @@ def main() -> None:
     onnx_dir = out_dir / 'onnx'
     onnx_file = onnx_dir / ONNX_FILE
     start = time.perf_counter()
-    with export_mode(
-        model,
-        prec.fp32_module_types(args.precision),
+    export_options = dict(
+        fp32_types=prec.fp32_module_types(args.precision),
         attention=attention_plan or 'legacy',
         msda='gridsample' if plugins is None else 'plugin',
-    ) as patched:
+    )
+    with export_mode(model, **export_options) as patched:
         if patched:
             logger.info('Export patches applied to %d modules', len(patched))
         if quantized:
@@ -385,7 +414,9 @@ def main() -> None:
                 report=calib['refine'],
             )
             with torch.no_grad():
-                quant_raw = [to_cpu(model._forward(x.to(device))) for x, _ in verify_batches]
+                quant_raw = [
+                    to_cpu(network_outputs(model, x.to(device))) for x, _ in verify_batches
+                ]
         # Partially quantized graphs need fp32-typed quantized layers, see int8_export_mode.
         fp32_layers = args.quant_fp32_layers or args.quant_auto_exclude is not None
         qdq = (
@@ -400,6 +431,8 @@ def main() -> None:
                 autocast_dtype=low_dtype,
             )
     logger.info('ONNX export took %.1fs', time.perf_counter() - start)
+    pin_queries = bool(verify_batches) and picks_locations(model)
+    quant_model = model.cpu() if pin_queries and quantized else None
     del model
     torch.cuda.empty_cache()
 
@@ -463,8 +496,23 @@ def main() -> None:
     write_meta(out_dir, meta)
     make_deploy_cfg(cfg).dump(str(out_dir / DEPLOY_CFG))
 
+    def pinned(picks: list) -> tuple[list, list | None]:
+        def run(torch_model: torch.nn.Module) -> list:
+            inputs = [x for x, _ in verify_batches]
+            return [to_cpu(out) for out in reference_outputs(torch_model, inputs, picks)]
+
+        ref = run(build_detector(cfg, args.checkpoint, device))
+        if quant_model is None:
+            return ref, None
+        torch.cuda.empty_cache()
+        with export_mode(quant_model.to(device), **export_options):
+            return ref, run(quant_model)
+
     if verify_batches:
-        verify = _verify(out_dir, verify_batches, ref_raw, ref_dets, device, quant_raw)
+        verify = _verify(
+            out_dir, verify_batches, ref_raw, ref_dets, device, quant_raw,
+            pinned if pin_queries else None,
+        )  # fmt: skip
         meta['verify'] = verify
         write_meta(out_dir, meta)
         logger.info('Verification against torch fp32:\n%s', json.dumps(verify, indent=2))

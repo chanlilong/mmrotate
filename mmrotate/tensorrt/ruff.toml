@@ -17,3 +17,4 @@ known-first-party = ["mmrotate"]
 [lint.per-file-ignores]
 # Triton kernels: pointer / scalar arguments are typed by the launch signature.
 "**/msda_kernel.py" = ["ANN001"]
+"**/roi_pool_kernel.py" = ["ANN001"]

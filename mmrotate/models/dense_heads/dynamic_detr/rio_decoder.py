@@ -87,6 +87,8 @@ class RiODynamicDecoder(nn.Module):
             ``keep_filters`` (see :class:`DynamicConv`; defaults to ``with_cp``).
     """
 
+    stage_type: type[RiODynamicStage] = RiODynamicStage
+
     def __init__(
         self,
         channels: int,
@@ -106,9 +108,14 @@ class RiODynamicDecoder(nn.Module):
         # Kept filters only live for one stage at a time when the stages are checkpointed.
         stage.setdefault('keep_filters', with_cp)
         self.stages = nn.ModuleList(
-            RiODynamicStage(channels, roi_size, **stage) for _ in range(num_layers)
+            self.stage_type(channels, roi_size, **stage) for _ in range(num_layers)
         )
         self.heads = RefinementHeads(num_layers, channels, num_classes, **(refinement or {}))
+
+    def _pool(self, features: list[Tensor], boxes: Tensor, unit: float) -> Tensor:
+        regions = to_pixels(boxes, unit)
+        size = regions[..., 2:4].clamp(min=MIN_SIDE)
+        return self.roi_pool(features, torch.cat([regions[..., :2], size, regions[..., 4:]], -1))
 
     def _run_stage(
         self,
@@ -119,11 +126,7 @@ class RiODynamicDecoder(nn.Module):
         unit: float,
         attn_mask: Tensor | None,
     ) -> Tensor:
-        regions = to_pixels(boxes, unit)
-        size = regions[..., 2:4].clamp(min=MIN_SIDE)
-        regions = torch.cat([regions[..., :2], size, regions[..., 4:]], dim=-1)
-        bins = self.roi_pool(features, regions)
-        return stage(query, self.position(boxes), bins, attn_mask)
+        return stage(query, self.position(boxes), self._pool(features, boxes, unit), attn_mask)
 
     def forward(
         self,

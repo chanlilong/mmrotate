@@ -176,10 +176,17 @@ class RotatedDynamicDETRHead(QueryPredictionMixin, BaseDenseHead):
         losses['pos_per_gt'] = pos.sum() / max(num_gts, 1)
         return losses
 
+    def final_outputs(
+        self, x: tuple[Tensor, ...], image_sizes: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
+        """Class logits and pixel boxes of the last stage, the input of ``predict_by_feat``."""
+        all_logits, all_boxes = self(x, image_sizes)
+        return all_logits[-1], all_boxes[-1]
+
     def predict(
         self, x: tuple[Tensor, ...], batch_data_samples: SampleList, rescale: bool = False
     ) -> InstanceList:
         """Detections of the last stage."""
         img_metas = [sample.metainfo for sample in batch_data_samples]
-        all_logits, all_boxes = self(x, self._image_sizes(img_metas, x[0].device))
-        return self.predict_by_feat(all_logits[-1], all_boxes[-1], img_metas, rescale=rescale)
+        outputs = self.final_outputs(x, self._image_sizes(img_metas, x[0].device))
+        return self.predict_by_feat(*outputs, img_metas, rescale=rescale)

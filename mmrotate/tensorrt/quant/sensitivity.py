@@ -20,21 +20,22 @@ from collections.abc import Sequence
 import torch
 from torch import Tensor, nn
 
+from ..queries import float_leaves, picks_of, reference_outputs
 from .common import QuantLayer, clear_pre_scale, quant_layers, quantizers_disabled
 
 logger = logging.getLogger(__name__)
 
 
-def _leaves(outputs: object) -> list[Tensor]:
-    if isinstance(outputs, Tensor):
-        return [outputs]
-    return [leaf for item in outputs for leaf in _leaves(item)]
+Picks = list[Tensor | None]
 
 
-@torch.no_grad()
-def _outputs(model: nn.Module, batches: Sequence[Tensor]) -> list[list[Tensor]]:
-    device = next(model.parameters()).device
-    return [[leaf.float() for leaf in _leaves(model._forward(x.to(device)))] for x in batches]
+def _outputs(
+    model: nn.Module, batches: Sequence[Tensor], picks: Picks | None = None
+) -> tuple[list[list[Tensor]], Picks]:
+    """Output tensors per batch, and the queries a DETR head picked (or was given)."""
+    outputs = reference_outputs(model, list(batches), picks)
+    leaves = [[leaf.float() for leaf in float_leaves(out)] for out in outputs]
+    return leaves, [picks_of(out) for out in outputs]
 
 
 def output_noise(outputs: list[list[Tensor]], reference: list[list[Tensor]]) -> float:
@@ -55,11 +56,12 @@ def output_noise(outputs: list[list[Tensor]], reference: list[list[Tensor]]) -> 
 def layer_sensitivity(model: nn.Module, batches: Sequence[Tensor]) -> dict[str, float]:
     """Output noise caused by quantizing each layer alone, by layer name."""
     with quantizers_disabled(model):
-        reference = _outputs(model, batches)
+        reference, picks = _outputs(model, batches)
     result = {}
     for layer in quant_layers(model):
         with quantizers_disabled(model, keep=(layer.input_quantizer, layer.weight_quantizer)):
-            result[layer.name] = output_noise(_outputs(model, batches), reference)
+            # The same queries every time: a swapped pair is not quantization noise.
+            result[layer.name] = output_noise(_outputs(model, batches, picks)[0], reference)
     return result
 
 
@@ -103,8 +105,8 @@ def auto_exclude(
         if layer.name in excluded:
             restore_float(layer, (originals or {}).get(layer.name))
     with quantizers_disabled(model):
-        reference = _outputs(model, batches)
-    noise = output_noise(_outputs(model, batches), reference)
+        reference, picks = _outputs(model, batches)
+    noise = output_noise(_outputs(model, batches, picks)[0], reference)
     logger.info(
         'Sensitivity: %d of %d layers kept in fp16 (budget %.3g), output noise %.3g',
         len(excluded), len(sensitivity), budget, noise,

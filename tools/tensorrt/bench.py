@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Latency of a torch detector vs its TensorRT deploy directories on dataset images.
 
-Times the network (``_forward``: backbone, neck, head forward) and, with
+Times the network (``network_outputs``: backbone, neck, head forward) and, with
 ``--e2e``, the whole ``predict`` (network + box decoding + rotated NMS, which is
 the same torch code for both) on preprocessed images of the config's dataset::
 
@@ -26,6 +26,7 @@ from mmengine.registry import init_default_scope
 from mmrotate.tensorrt import init_trt_detector
 from mmrotate.tensorrt.calibration import build_input_loader, iter_batches
 from mmrotate.tensorrt.export import build_detector
+from mmrotate.tensorrt.queries import network_outputs
 
 Batch = tuple[torch.Tensor, list]
 TORCH_MODES = (('fp32', None), ('fp16 amp', torch.float16), ('bf16 amp', torch.bfloat16))
@@ -128,7 +129,7 @@ def main() -> None:
 
         row = _bench(
             f'TensorRT {meta["precision"]}',
-            lambda batch, model=model: model._forward(batch[0]),
+            lambda batch, model=model: network_outputs(model, batch[0]),
             predict if args.e2e else None,
             batches[tuple(meta['input_shape'])],
             args,
@@ -146,7 +147,7 @@ def main() -> None:
 
             def forward(batch: Batch, autocast: Callable = autocast) -> object:
                 with autocast():
-                    return torch_model._forward(batch[0])
+                    return network_outputs(torch_model, batch[0])
 
             def predict(batch: Batch, autocast: Callable = autocast) -> object:
                 with autocast():

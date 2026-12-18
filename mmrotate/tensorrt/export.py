@@ -1,11 +1,12 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Torch model -> ONNX for the TensorRT engine of a single-stage detector.
 
-The engine computes ``detector._forward(inputs)`` (backbone, neck and
-``bbox_head.forward``). Its nested tuple output (e.g. ``(cls_scores,
-bbox_preds, angle_preds)`` with one tensor per level) is flattened to named
-ONNX outputs, and the nesting is stored as a JSON-able spec so the runtime can
-rebuild it and call the unchanged ``bbox_head.predict_by_feat``.
+The engine computes :func:`~mmrotate.tensorrt.queries.network_outputs`: backbone,
+neck and ``bbox_head.forward``, or for DETR heads the last decoder layer's class
+logits and boxes. The nested tuple output (e.g. ``(cls_scores, bbox_preds,
+angle_preds)`` with one tensor per level) is flattened to named ONNX outputs, and
+the nesting is stored as a JSON-able spec so the runtime can rebuild it and call
+the unchanged ``bbox_head.predict_by_feat``.
 """
 
 import copy
@@ -15,6 +16,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 from mmdet.models.detectors import SingleStageDetector
 from mmengine.config import Config
 from mmengine.model import revert_sync_batchnorm
@@ -24,8 +26,9 @@ from torch import Tensor, nn
 from mmrotate.registry import MODELS
 from mmrotate.utils import register_all_modules
 
-from .attention import upgrade_attention_nodes
-from .plugins.msda import PLUGIN_NAMESPACE
+from .attention import AttentionExporter, upgrade_attention_nodes
+from .plugins.ptx import PLUGIN_NAMESPACE
+from .queries import network_outputs
 
 # Nesting of the engine outputs: ``None`` is a tensor leaf, a list a tuple.
 OutputSpec = list | None
@@ -73,14 +76,14 @@ def output_names(spec: OutputSpec, prefix: str = 'out') -> list[str]:
 
 
 class ExportWrapper(nn.Module):
-    """``detector._forward`` with flat outputs, for ``torch.onnx.export``."""
+    """:func:`network_outputs` with flat outputs, for ``torch.onnx.export``."""
 
     def __init__(self, detector: SingleStageDetector) -> None:
         super().__init__()
         self.detector = detector
 
     def forward(self, inputs: Tensor) -> tuple[Tensor, ...]:
-        leaves, _ = flatten_outputs(self.detector._forward(inputs))
+        leaves, _ = flatten_outputs(network_outputs(self.detector, inputs))
         return tuple(leaves)
 
 
@@ -148,7 +151,7 @@ def export_onnx(
     opset: int = 19,
     autocast_dtype: torch.dtype | None = None,
 ) -> tuple[OutputSpec, list[str]]:
-    """Export ``model._forward`` with a static input shape.
+    """Export :func:`network_outputs` with a static input shape.
 
     Call inside :func:`~mmrotate.tensorrt.export_patches.export_mode`. Uses
     the TorchScript exporter: the backbones' shape-dependent Python logic
@@ -168,8 +171,11 @@ def export_onnx(
     autocast = (
         torch.autocast(device.type, dtype=autocast_dtype) if autocast_dtype else nullcontext()
     )
+    attention = F.scaled_dot_product_attention  # replaced by export_mode
+    if isinstance(attention, AttentionExporter):
+        attention.restart()
     with autocast:
-        _, spec = flatten_outputs(model._forward(dummy))
+        _, spec = flatten_outputs(network_outputs(model, dummy))
     names = output_names(spec)
     onnx_file = Path(onnx_file)
     onnx_file.parent.mkdir(parents=True, exist_ok=True)
@@ -188,5 +194,7 @@ def export_onnx(
             do_constant_folding=True,
             custom_opsets={PLUGIN_NAMESPACE: 1},
         )
+    if isinstance(attention, AttentionExporter):
+        attention.check_complete()
     upgrade_attention_nodes(str(onnx_file))
     return spec, names

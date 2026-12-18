@@ -123,11 +123,15 @@ class RotatedRiODETRHead(QueryPredictionMixin, BaseDenseHead):
         logits = inverse_sigmoid(torch.cat(levels) / unit)
         return torch.cat([logits, torch.zeros_like(logits[:, :1])], dim=1)
 
+    def pick_locations(self, logits: Tensor) -> Tensor:
+        """``[B, num_queries]`` most confident locations of ``[B, N, num_classes]``, best first."""
+        return logits.amax(-1).topk(min(self.num_queries, logits.size(1)), dim=1).indices
+
     def select_queries(self, memory: Tensor, anchors: Tensor) -> LayerOutput:
         """The most confident locations, with their class logits and boxes."""
         embed = self.proposal_embed(memory)
         logits = self.proposal_class(embed).float()
-        top = logits.amax(-1).topk(min(self.num_queries, logits.size(1)), dim=1).indices[..., None]
+        top = self.pick_locations(logits)[..., None]
         embed = embed.gather(1, top.expand(-1, -1, embed.size(-1)))
         logits = logits.gather(1, top.expand(-1, -1, logits.size(-1)))
         boxes = self.proposal_box(embed).float() + anchors[top[..., 0]]
@@ -183,12 +187,16 @@ class RotatedRiODETRHead(QueryPredictionMixin, BaseDenseHead):
         """Not used: :meth:`loss` covers it."""
         raise NotImplementedError
 
+    def final_outputs(self, x: tuple[Tensor, ...]) -> tuple[Tensor, Tensor]:
+        """Class logits and pixel boxes of the last layer, the input of ``predict_by_feat``."""
+        last = self(x)[0][-1]
+        boxes = to_pixels(last.boxes, self.unit(x))
+        boxes = torch.cat([boxes[..., :2], boxes[..., 2:4].clamp(min=1e-3), boxes[..., 4:]], -1)
+        return last.logits, boxes
+
     def predict(
         self, x: tuple[Tensor, ...], batch_data_samples: SampleList, rescale: bool = False
     ) -> InstanceList:
         """Detections of the last layer."""
         img_metas = [sample.metainfo for sample in batch_data_samples]
-        last = self(x)[0][-1]
-        boxes = to_pixels(last.boxes, self.unit(x))
-        boxes = torch.cat([boxes[..., :2], boxes[..., 2:4].clamp(min=1e-3), boxes[..., 4:]], -1)
-        return self.predict_by_feat(last.logits, boxes, img_metas, rescale=rescale)
+        return self.predict_by_feat(*self.final_outputs(x), img_metas, rescale=rescale)

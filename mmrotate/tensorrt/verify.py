@@ -7,13 +7,12 @@ import torch
 from mmcv.ops import box_iou_rotated
 from torch import Tensor
 
-from .export import flatten_outputs
+from .queries import float_leaves
 
 
 def raw_output_errors(ref: object, test: object) -> dict:
     """Max abs / relative error over all (nested) head outputs; ``inf`` if any is NaN / inf."""
-    ref_leaves, _ = flatten_outputs(ref)
-    test_leaves, _ = flatten_outputs(test)
+    ref_leaves, test_leaves = float_leaves(ref), float_leaves(test)
     max_err, max_ref, rel, finite = 0.0, 0.0, 0.0, True
     for r, t in zip(ref_leaves, test_leaves, strict=True):
         r, t = r.float(), t.float().to(r.device)

@@ -18,13 +18,19 @@ from collections.abc import Iterable, Sequence
 import torch
 from torch import Tensor
 
-from .plugins.msda import PLUGIN_NAME
+from .plugins import PLUGIN_NAMES
 from .runtime import TRTEngine
 
 # First match wins. TensorRT names fused layers after the ONNX nodes (module
 # scopes) they contain, or gives them a synthetic name (``__myl_...``); the
-# names of a layer's output tensors, then of its inputs, are matched as well.
+# names of a layer's output tensors, then of the ONNX nodes in its metadata, then
+# of its inputs, are matched as well.
 DEFAULT_GROUPS: tuple[tuple[str, str], ...] = (
+    ('decoder self-attention', r'/decoder/(stages|layers)\.\d+/self_attn'),
+    ('decoder RoI pooling', r'/decoder/roi_pool'),
+    ('decoder cross-attention', r'/decoder/(stages|layers)\.\d+/cross_attn'),
+    ('decoder box and class outputs', r'/decoder/heads/'),
+    ('decoder other', r'/decoder/'),
     ('msda', r'MSDAFused|/attn/(GridSample|value_proj|sampling_offsets|attention_weights)'),
     ('vit attention', r'blocks?[./]\d+/attn/'),
     ('vit mlp', r'blocks?[./]\d+/mlp/'),
@@ -58,7 +64,8 @@ def _is_plugin(layer: dict) -> bool:
         return True
     # TensorRT 11.4 on Blackwell places plugins inside a Myelin graph, where they are listed as
     # ``custom_layer`` named after the ONNX node; other custom layers (e.g. in INT8 graphs) exist.
-    return layer_type == 'custom_layer' and PLUGIN_NAME in str(layer.get('Name', ''))
+    name = str(layer.get('Name', ''))
+    return layer_type == 'custom_layer' and any(plugin in name for plugin in PLUGIN_NAMES)
 
 
 def fusion_summary(layers: Sequence[dict]) -> dict:
@@ -136,8 +143,8 @@ def group_times(
     Args:
         times: Output of :func:`profile_layers`.
         layers: Output of :func:`layer_info`; lets layers with synthetic names
-            be attributed through their tensor names, and fused attention
-            layers through their type.
+            be attributed through their tensor names or metadata, and fused
+            attention layers without either through their type.
         groups: ``(component, regex)`` pairs, first match wins.
     """
     compiled = [(name, re.compile(pattern)) for name, pattern in groups]
@@ -146,16 +153,18 @@ def group_times(
     out['other'] = 0.0
     for layer_name, ms in times.items():
         layer = info.get(layer_name, {})
-        if layer and _is_mha(layer):
-            out[MHA_GROUP] = out.get(MHA_GROUP, 0.0) + ms
-            continue
+        metadata = str(layer.get('Metadata', ''))
         texts = (
             layer_name + ' ' + _tensor_names(layer, 'Outputs'),
+            metadata,
             _tensor_names(layer, 'Inputs'),
         )
+        fallback = 'other'
+        if layer and _is_mha(layer):  # its tensors belong to the neighbouring layers
+            texts, fallback = (metadata,), MHA_GROUP
         group = next(
             (name for text in texts for name, pattern in compiled if pattern.search(text)),
-            'other',
+            fallback,
         )
         out[group] += ms
     return {name: ms for name, ms in out.items() if ms > 0}

@@ -24,6 +24,8 @@ from contextlib import contextmanager
 import torch
 from torch import Tensor, nn
 
+from .queries import network_outputs
+
 logger = logging.getLogger(__name__)
 
 PRECISIONS = ('fp32', 'fp16', 'bf16', 'int8', 'fp8')
@@ -37,7 +39,10 @@ DEFAULT_QUANT_EXCLUDE = ('*bbox_head.rtm_*', '*.sampling_offsets*', '*.attention
 # projection that takes the attention output (timm / RADIO / LingBot ViTs). A
 # Q node directly on a fused attention makes TensorRT build an int8 attention,
 # which has no kernel beyond 512 tokens (the engine fails to build).
-FUSED_ATTENTION_EXCLUDE = ('*.attn.proj',)
+FUSED_ATTENTION_EXCLUDE = ('*.attn.proj', '*.self_attn.out_proj')
+# Kept in high precision by default for DETR heads: they decode box distributions, and Dynamic
+# DETR's generate filters. Behind a large backbone they are a small part of the work.
+QUERY_HEAD_EXCLUDE = ('*bbox_head.*',)
 
 
 def autocast_dtype(precision: str) -> torch.dtype | None:
@@ -196,6 +201,21 @@ def fold_conv_bn(model: nn.Module) -> int:
     return num
 
 
+def drop_zero_biases(model: nn.Module) -> int:
+    """Remove all-zero biases of convs, in place; returns how many.
+
+    TensorRT 11.4 finds no INT8 kernel for a quantized conv with a zero bias on an RTX 3090
+    ("No supported formats"), while the same conv without a bias builds. Trained models hardly
+    have one, freshly initialised layers and folded untrained BatchNorms do.
+    """
+    num = 0
+    for module in model.modules():
+        if isinstance(module, nn.Conv2d) and module.bias is not None and not module.bias.any():
+            module.bias = None
+            num += 1
+    return num
+
+
 def quantize(
     model: nn.Module,
     precision: str,
@@ -217,7 +237,7 @@ def quantize(
     Args:
         model: Detector in eval mode (inside ``export_mode``).
         precision: ``'int8'`` or ``'fp8'``.
-        batches: Preprocessed input batches, run through ``model._forward``.
+        batches: Preprocessed input batches, run through the network.
         method: ``'max'`` / ``'mse'`` (ModelOpt algorithms) or ``'entropy'`` /
             ``'percentile'`` (histograms of the activations, int8 only).
         exclude: Module name patterns (fnmatch) that are not quantized.
@@ -245,9 +265,10 @@ def quantize(
 
     def forward_loop(m: nn.Module) -> None:
         for x in batches:
-            m._forward(x.to(device))
+            network_outputs(m, x.to(device))
 
     logger.info('Folded %d BatchNorms into convs', fold_conv_bn(model))
+    logger.info('Dropped %d all-zero conv biases', drop_zero_biases(model))
     cfg = _quant_cfg(precision, exclude)
     if method == 'mse':
         cfg['algorithm'] = 'mse'
@@ -264,7 +285,9 @@ def quantize(
     if refining:
         from .quant import refine
 
-        result = refine(model, batches[:refine_batches], algos, exclude_budget, recalibrate)
+        result = refine(
+            model, batches[:refine_batches], algos, exclude_budget, recalibrate, batches
+        )
         if report is not None:
             report.update(result)
     _fix_degenerate_amax(model, precision)

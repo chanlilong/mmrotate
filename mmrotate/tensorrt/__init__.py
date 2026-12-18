@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """TensorRT export and inference for mmrotate single-stage detectors.
 
-See ``TENSORRT.md`` in this folder. ``tensorrt``, ``modelopt``, ``onnx`` and
+See ``docs/en/user_guides/TENSORRT.md``. ``tensorrt``, ``modelopt``, ``onnx`` and
 ``triton`` are only imported when an engine is built, run or quantized.
 """
 

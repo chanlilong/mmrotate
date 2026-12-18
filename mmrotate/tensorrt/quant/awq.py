@@ -14,7 +14,11 @@ input of the DINOv3 models) otherwise sets the step size of all channels. The
 division is not folded into the previous layer (the tensor usually feeds
 several layers and passes through non-linearities): it stays as an explicit
 per-channel multiply in front of the Q/DQ pair (``pre_quant_scale`` of the
-ModelOpt quantizer), i.e. per-channel activation quantization.
+ModelOpt quantizer), i.e. per-channel activation quantization. The error is
+searched on a few batches, but ``act_range_c`` is taken over all calibration
+images (:func:`input_channel_ranges`): a channel that is silent in the few
+batches would otherwise be scaled up, and a spike in another image would then
+set the step size of the whole layer.
 
 **Clip search** (:func:`awq_clip`). Each output channel's weight range is
 shrunk by the ratio that minimises that channel's output error, trading
@@ -22,11 +26,12 @@ clipping of a few large weights for a finer step.
 """
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 from torch import Tensor, nn
 
+from ..queries import network_outputs
 from .common import (
     QuantLayer,
     capture,
@@ -36,6 +41,7 @@ from .common import (
     pre_scale,
     quant_layers,
     quantizers_disabled,
+    set_weight_amax,
     weight_amax,
 )
 
@@ -49,6 +55,36 @@ def input_channel_range(layer: QuantLayer, x: Tensor) -> Tensor:
     """``max |x|`` per input channel."""
     dims = (0, 2, 3) if layer.is_conv else tuple(range(x.dim() - 1))
     return x.abs().amax(dims)
+
+
+@torch.no_grad()
+def input_channel_ranges(model: nn.Module, batches: Sequence[Tensor]) -> dict[str, Tensor]:
+    """:func:`input_channel_range` of every quantized layer over ``batches``, by layer name.
+
+    Float inputs, before any input scale. Layers that are never called are left out.
+    """
+    device = next(model.parameters()).device
+    ranges: dict[str, Tensor] = {}
+
+    def observe(layer: QuantLayer) -> Callable[..., None]:
+        def hook(module: nn.Module, args: tuple) -> None:
+            new = input_channel_range(layer, args[0].detach().float())
+            old = ranges.get(layer.name)
+            ranges[layer.name] = new if old is None else torch.maximum(old, new)
+
+        return hook
+
+    handles = [
+        layer.module.register_forward_pre_hook(observe(layer)) for layer in quant_layers(model)
+    ]
+    try:
+        with quantizers_disabled(model):
+            for x in batches:
+                network_outputs(model, x.to(device))
+    finally:
+        for handle in handles:
+            handle.remove()
+    return ranges
 
 
 def weight_channel_range(layer: QuantLayer, weight: Tensor) -> Tensor:
@@ -71,15 +107,22 @@ def scale_weight(layer: QuantLayer, weight: Tensor, s: Tensor) -> Tensor:
 
 
 def _quantized_error(
-    layer: QuantLayer, xs: Sequence[Tensor], refs: Sequence[Tensor], weight: Tensor, s: Tensor
+    layer: QuantLayer,
+    xs: Sequence[Tensor],
+    refs: Sequence[Tensor],
+    weight: Tensor,
+    s: Tensor,
+    act: Tensor,
 ) -> float:
-    """Squared output error of the W8A8 layer with input scale ``1 / s``."""
+    """Squared output error of the W8A8 layer with input scale ``1 / s``.
+
+    ``act`` is the range of every input channel, from which the step size follows.
+    """
     shape = channel_shape(layer)
     w = scale_weight(layer, weight, s)
     wq = fake_quant(w, weight_amax(w))
     inv = (1.0 / s).reshape(shape)
-    amax = max(float((x * inv).abs().max()) for x in xs)
-    amax = torch.tensor(amax, device=weight.device)
+    amax = (act / s).max()
     err = 0.0
     for x, ref in zip(xs, refs, strict=True):
         out = layer_forward(layer, fake_quant(x * inv, amax), wq)
@@ -93,6 +136,7 @@ def awq_scale_layer(
     xs: Sequence[Tensor],
     alphas: Sequence[float] = ALPHAS,
     min_gain: float = 0.1,
+    act: Tensor | None = None,
 ) -> dict:
     """Search and apply the per-input-channel scale of one layer.
 
@@ -102,6 +146,8 @@ def awq_scale_layer(
         xs: Float inputs of the layer (before any input scale).
         alphas: Exponents to try.
         min_gain: Minimum relative error reduction to apply a scale.
+        act: Range of every input channel, over more images than ``xs``
+            (default: the range over ``xs``).
 
     Returns:
         ``alpha`` (``None`` if unscaled), and the errors without / with it.
@@ -109,8 +155,9 @@ def awq_scale_layer(
     weight = layer.module.weight.detach().float()
     refs = [layer_forward(layer, x, weight) for x in xs]
     ones = torch.ones(weight.shape[1] * layer.groups, device=weight.device)
-    base = _quantized_error(layer, xs, refs, weight, ones)
-    act = torch.stack([input_channel_range(layer, x) for x in xs]).amax(0)
+    seen = torch.stack([input_channel_range(layer, x) for x in xs]).amax(0)
+    act = seen if act is None else torch.maximum(seen, act.to(seen.device))
+    base = _quantized_error(layer, xs, refs, weight, ones, act)
     w_range = weight_channel_range(layer, weight)
     # Channels that are always zero, or unused by the weights, keep scale 1.
     live = (act > 0) & (w_range > 0)
@@ -121,7 +168,7 @@ def awq_scale_layer(
         # Scale-free: a common factor moves between the two quantizer ranges.
         s = s / s[live].log().mean().exp() if bool(live.any()) else s
         s = s.clamp(1e-4, 1e4)
-        err = _quantized_error(layer, xs, refs, weight, s)
+        err = _quantized_error(layer, xs, refs, weight, s, act)
         if err < best[0]:
             best = (err, alpha, s)
     err, alpha, s = best
@@ -131,8 +178,8 @@ def awq_scale_layer(
     module.weight.data.copy_(scale_weight(layer, weight, s).to(module.weight.dtype))
     inv = (1.0 / s).reshape(channel_shape(layer))
     layer.input_quantizer.pre_quant_scale = inv
-    layer.input_quantizer.amax = torch.stack([(x * inv).abs().amax() for x in xs]).amax()
-    layer.weight_quantizer.amax = weight_amax(module.weight.float())
+    layer.input_quantizer.amax = (act / s).max()
+    set_weight_amax(layer, weight_amax(module.weight.float()))
     return dict(alpha=alpha, err_before=base, err_after=err)
 
 
@@ -170,7 +217,7 @@ def awq_clip_layer(
     errors = torch.stack(errors)  # (ratios, out channels)
     best = errors.argmin(0)
     chosen = torch.tensor(ratios, device=weight.device)[best]
-    layer.weight_quantizer.amax = base_amax * chosen.reshape(base_amax.shape)
+    set_weight_amax(layer, base_amax * chosen.reshape(base_amax.shape))
     first = ratios.index(1.0)
     return dict(
         mean_ratio=float(chosen.mean()),
@@ -186,12 +233,23 @@ def _layer_inputs(model: nn.Module, layer: QuantLayer, batches: Sequence[Tensor]
 
 
 @torch.no_grad()
-def awq_scale(model: nn.Module, batches: Sequence[Tensor], min_gain: float = 0.1) -> list[dict]:
+def awq_scale(
+    model: nn.Module,
+    batches: Sequence[Tensor],
+    min_gain: float = 0.1,
+    range_batches: Sequence[Tensor] | None = None,
+) -> list[dict]:
     """Apply :func:`awq_scale_layer` to every quantized layer of ``model``.
 
-    Call the activation calibration again afterwards (the ranges set here come
-    from ``batches`` only).
+    Args:
+        model: Quantized, calibrated model.
+        batches: Calibration batches the scales are searched on.
+        min_gain: See :func:`awq_scale_layer`.
+        range_batches: All calibration batches, for the channel ranges
+            (default: ``batches``). Call the activation calibration again
+            afterwards if it is not ``max`` calibration over these.
     """
+    ranges = input_channel_ranges(model, batches if range_batches is None else range_batches)
     report = []
     for layer in quant_layers(model):
         if pre_scale(layer) is not None:
@@ -199,7 +257,7 @@ def awq_scale(model: nn.Module, batches: Sequence[Tensor], min_gain: float = 0.1
         xs = _layer_inputs(model, layer, batches)
         if not xs:
             continue
-        result = awq_scale_layer(layer, xs, min_gain=min_gain)
+        result = awq_scale_layer(layer, xs, min_gain=min_gain, act=ranges.get(layer.name))
         report.append(dict(layer=layer.name, **result))
     scaled = [r for r in report if r['alpha'] is not None]
     logger.info('AWQ scale: %d of %d layers scaled', len(scaled), len(report))

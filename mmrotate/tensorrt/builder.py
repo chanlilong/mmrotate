@@ -117,7 +117,7 @@ def build_engine(
     )
     ptx_arch = nullcontext()
     if plugins == 'aot' and hardware_compat == 'ampere+':
-        from .plugins.msda import plugin_ptx_arch
+        from .plugins.ptx import plugin_ptx_arch
 
         ptx_arch = plugin_ptx_arch(AMPERE_PLUS_ARCH)
     with ptx_arch:

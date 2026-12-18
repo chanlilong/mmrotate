@@ -17,6 +17,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from ..queries import network_outputs
+
 QMAX = 127.0
 
 
@@ -71,6 +73,12 @@ def weight_amax(weight: Tensor) -> Tensor:
     """Per-output-channel ``max |w|``, shaped to broadcast against ``weight``."""
     amax = weight.detach().abs().flatten(1).amax(1)
     return amax.reshape(-1, *([1] * (weight.dim() - 1)))
+
+
+def set_weight_amax(layer: QuantLayer, amax: Tensor) -> None:
+    """Set the weight range; ModelOpt keeps a single output channel's as a scalar."""
+    quantizer = layer.weight_quantizer
+    quantizer.amax = amax.reshape(quantizer.amax.shape)
 
 
 def layer_forward(layer: QuantLayer, x: Tensor, weight: Tensor) -> Tensor:
@@ -136,7 +144,7 @@ def capture(
     try:
         for x in batches:
             try:
-                model._forward(x.to(device))
+                network_outputs(model, x.to(device))
             except _StopForward:
                 pass
     finally:
