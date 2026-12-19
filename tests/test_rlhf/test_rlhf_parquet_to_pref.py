@@ -68,8 +68,8 @@ def test_accept_edit_delete() -> None:
         # accepted as proposed (only the class path changed): no pair
         _row('ai', 'tp_corrected', 1, partner_id=1.0, iou=1.0),
         _row('approved', 'tp_corrected', 1, partner_id=1.0, iou=1.0),
-        # moved by the human: an edit pair
-        _row('ai', 'tp_corrected', 2, partner_id=2.0, iou=0.6),
+        # moved by the human: an edit pair (preserves zoom_edit when present)
+        _row('ai', 'tp_corrected', 2, partner_id=2.0, iou=0.6, zoom=2.5),
         _row('approved', 'tp_corrected', 2, partner_id=2.0, iou=0.6, **_box(25.0, 53.0)),
         # deleted: one pair per class the prompt covers, sharing the weight
         _row('ai', 'fp', 3, status='deleted'),
@@ -82,6 +82,7 @@ def test_accept_edit_delete() -> None:
     assert _types(result) == Counter(edit=1, delete=2)
     edit = next(p for p in rec['pairs'] if p['type'] == 'edit')
     assert edit['chosen'] == '2' and edit['chosen_label'] == 'small-vehicle'
+    assert edit['zoom_edit'] == pytest.approx(2.5)
     # The prompt spans two classes, so the rejected side takes the chosen class.
     assert edit['rejected']['label'] == 'small-vehicle'
     assert edit['rejected']['poly'] != rec['final_instances'][1]['poly']

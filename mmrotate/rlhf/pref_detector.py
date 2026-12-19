@@ -48,9 +48,10 @@ class PrefRTMDet(RTMDet):
         ref_ckpt: Checkpoint of the reference, normally the same file as ``load_from``.
             ``None`` snapshots the student at the first training step, which is only
             right for a run that starts at iteration 0 (it is refused on resume).
-        freeze_bn: Keep BatchNorm layers in eval mode while training. Short fine-tunes
-            on a few images should not re-estimate the statistics, and it makes the
-            student equal the reference at step 0 (every margin starts at exactly 0).
+        freeze_bn: Keep all ``_BatchNorm`` layers (backbone, neck, SepBN head) in eval
+            mode while training. Short fine-tunes on telemetry should not re-estimate
+            running statistics, and it makes the student equal the reference at step 0.
+            Pair with ``EMAHook(update_buffers=False)`` so EMA buffers stay anchored too.
     """
 
     def __init__(
@@ -108,11 +109,18 @@ class PrefRTMDet(RTMDet):
         if getattr(self.bbox_head, 'needs_reference', False):
             if not self._reference:
                 self._reference.append(self._build_reference())
+            ref = self._reference[0]
+            if next(ref.parameters()).device != batch_inputs.device:
+                ref.to(batch_inputs.device)
             with torch.no_grad():
-                ref_outs = self._reference[0](batch_inputs, backbone_feats)
+                ref_outs = ref(batch_inputs, backbone_feats)
         gt_instances, gt_instances_ignore, img_metas = unpack_gt_instances(batch_data_samples)
         prefs = [
             sample.pref_instances if 'pref_instances' in sample else None
+            for sample in batch_data_samples
+        ]
+        unviewed_masks = [
+            sample.unviewed_mask.data[0] if 'unviewed_mask' in sample else None
             for sample in batch_data_samples
         ]
         return self.bbox_head.loss_by_feat(
@@ -122,4 +130,5 @@ class PrefRTMDet(RTMDet):
             gt_instances_ignore,
             ref_outs=ref_outs,
             batch_pref_instances=prefs,
+            unviewed_masks=unviewed_masks,
         )

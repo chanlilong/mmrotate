@@ -205,6 +205,8 @@ def convert(
                 iou = poly_iou(poly, chosen['poly']) if r.get('iou') is None else float(r['iou'])  # type: ignore[arg-type]
                 # A prompt spanning several classes carries no class verdict of its own.
                 ai_label = ai_classes[0] if len(ai_classes) == 1 else chosen['label']
+                zoom_val = r.get('zoom_edit', r.get('zoom'))
+                zoom_edit = None if zoom_val is None else round(float(zoom_val), 4)  # type: ignore[arg-type]
                 if iou >= jitter_iou:
                     if ai_label == chosen['label']:
                         stats['accept'] += 1
@@ -215,16 +217,17 @@ def convert(
                     kind = 'edit'
                     rejected = dict(poly=poly, label=ai_label, score=score)
                     chosen['origin'] = 'edited'
-                pairs.append(
-                    dict(
-                        type=kind,
-                        weight=1.0,
-                        edit_iou=round(iou, 4),
-                        chosen=chosen['id'],
-                        chosen_label=chosen['label'],
-                        rejected=rejected,
-                    )
+                pair_rec: dict[str, object] = dict(
+                    type=kind,
+                    weight=1.0,
+                    edit_iou=round(iou, 4),
+                    chosen=chosen['id'],
+                    chosen_label=chosen['label'],
+                    rejected=rejected,
                 )
+                if zoom_edit is not None:
+                    pair_rec['zoom_edit'] = zoom_edit
+                pairs.append(pair_rec)
                 stats[kind] += 1
             elif label != 'unresolved':
                 stats[f'ai_skipped_{label}'] += 1

@@ -18,17 +18,23 @@ class PrefDOTADataset(DOTADataset):
     """Annotator feedback as preference pairs, on DOTA-format image patches.
 
     ``ann_file`` is the JSON ``tools/rlhf/parquet_to_pref.py`` writes. Every box of an
-    image (approved, rejected, undecided) becomes one entry of ``instances`` so the stock
-    geometric transforms move the two sides of a pair together; ``data_info['pref']``
-    says what each entry is and how they pair up, and ``PackPrefDetInputs`` splits them
-    again after the transforms::
+    image (approved, rejected, undecided) becomes one entry of ``instances`` so geometric
+    transforms move the two sides of a pair together; ``data_info['pref']`` says what
+    each entry is and how they pair up, and ``PackPrefDetInputs`` splits them again after
+    the transforms::
 
         pref = dict(
             role=[...],                 # per instance: ROLE_FINAL / REJECTED / IGNORE
-            pairs=[dict(type, chosen, rejected, chosen_label, rejected_label, weight)],
-            reviewed_classes=[...])     # class ids a human reviewed on this image
+            pairs=[dict(type, chosen, rejected, chosen_label, rejected_label,
+                        weight, zoom_edit)],
+            reviewed_classes=[...],     # class ids a human reviewed on this image
+            unviewed_mask_path=...,     # optional path to uint8 binary mask (1=unviewed)
+            viewport_coverage=[...],    # optional list of {poly, max_zoom, dwell_s}
+            unviewed_polygons=[...])    # optional list of {poly} (explicit unviewed areas)
 
-    ``chosen`` and ``rejected`` index ``instances`` (-1 for the background side).
+    ``chosen`` and ``rejected`` index ``instances`` (-1 for the background side). Use
+    ``PrefRandomRotate`` instead of stock ``RandomRotate`` when rotation augmentation is
+    enabled so out-of-bounds box filtering keeps ``pref`` synchronized.
 
     Args:
         type_weights: Multiplier per pair type name (``edit`` / ``delete`` / ``add`` /
@@ -43,6 +49,7 @@ class PrefDOTADataset(DOTADataset):
         with open(self.ann_file) as f:
             records = json.load(f)['data_list']
         cls_map = {c: i for i, c in enumerate(self.metainfo['classes'])}
+        ann_dir = osp.dirname(self.ann_file)
         data_list = []
         for rec in records:
             instances: list[dict] = []
@@ -81,6 +88,8 @@ class PrefDOTADataset(DOTADataset):
                         )
                         role.append(ROLE_REJECTED)
                     rejected = rejected_index[key]
+                zoom_raw = pair.get('zoom_edit')
+                zoom_edit = 0.0 if zoom_raw is None else float(zoom_raw)
                 pairs.append(
                     dict(
                         type=PAIR_TYPES[pair['type']],
@@ -89,11 +98,16 @@ class PrefDOTADataset(DOTADataset):
                         chosen_label=chosen_label,
                         rejected_label=rejected_label,
                         weight=weight,
+                        zoom_edit=zoom_edit,
                     )
                 )
 
             reviewed = rec.get('reviewed_classes')
             file_name = rec['file_name']
+            mask_rel = rec.get('unviewed_mask')
+            mask_path = None
+            if mask_rel:
+                mask_path = mask_rel if osp.isabs(mask_rel) else osp.join(ann_dir, mask_rel)
             data_list.append(
                 dict(
                     img_id=osp.splitext(file_name)[0],
@@ -106,6 +120,9 @@ class PrefDOTADataset(DOTADataset):
                         reviewed_classes=(
                             None if reviewed is None else [cls_map[c] for c in reviewed]
                         ),
+                        unviewed_mask_path=mask_path,
+                        viewport_coverage=rec.get('viewport_coverage'),
+                        unviewed_polygons=rec.get('unviewed_polygons'),
                     ),
                 )
             )

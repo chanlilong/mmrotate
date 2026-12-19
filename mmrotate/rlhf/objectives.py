@@ -1,9 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Preference objectives on a dense detector: one per ablation arm of the research note.
+"""Preference objectives on a dense detector: one per ablation arm of the guide.
 
-All of them take plain tensors, so they can be unit-tested without a model. ``margin``
-is the DPO log-ratio difference of a pair (``dpo_margin``); weights are the per-pair
-weights from the telemetry.
+All of them take plain tensors so they can be unit-tested without a model. ``margin`` is
+the log-ratio difference of a pair (``dpo_margin``); weights are per-pair telemetry
+weights.
 """
 
 from __future__ import annotations
@@ -15,12 +15,56 @@ from torch import Tensor
 from mmrotate.structures.bbox import rbbox_overlaps
 
 from .assign import PairBatch
-from .likelihood import PairTerms, loc_log_prob
+from .likelihood import (
+    PairTerms,
+    loc_log_prob,
+    rnwd_log_prob,
+    rnwd_similarity,
+    zoom_aware_c_pair,
+)
 from .schema import PAIR_ADD, PAIR_DELETE, PAIR_EDIT, PAIR_RELABEL
 
 
 def _weighted_mean(value: Tensor, weight: Tensor) -> Tensor:
     return (value * weight).sum() / weight.sum().clamp_min(1.0)
+
+
+def _pt_wmean(value: Tensor, weight: Tensor) -> Tensor:
+    return (value * weight).sum(1) / weight.sum(1).clamp_min(1e-6)
+
+
+def exact_bernoulli_kl(z_theta: Tensor, z_ref: Tensor) -> Tensor:
+    """Closed-form per-point ``KL(Bern(sigma(z_theta)) || Bern(sigma(z_ref)))``.
+
+    Zero Monte Carlo variance; used as the exact KL anchor ``z0`` in Exact-KL KTO.
+    """
+    p = torch.sigmoid(z_theta).clamp(1e-6, 1.0 - 1e-6)
+    log_p = F.logsigmoid(z_theta)
+    log_1mp = F.logsigmoid(-z_theta)
+    log_q = F.logsigmoid(z_ref)
+    log_1mq = F.logsigmoid(-z_ref)
+    return (p * (log_p - log_q) + (1.0 - p) * (log_1mp - log_1mq)).clamp_min(0.0)
+
+
+def rnwd_sft_loss(
+    pred_boxes: Tensor,
+    target_boxes: Tensor,
+    weights: Tensor,
+    *,
+    c0: float = 0.5,
+    s: float = 0.25,
+    eps: float = 1e-4,
+) -> Tensor:
+    """Weighted sum of ``1 - R-NWD(pred, target)`` for SFT positive priors (Arm B3).
+
+    Uses box-adaptive scale ``C = c0 * sqrt(w_t * h_t)`` (detached). Supplies smooth,
+    non-vanishing gradients on tiny rotated boxes where ``RotatedIoU == 0``.
+    """
+    if pred_boxes.numel() == 0:
+        return pred_boxes.sum() * 0
+    c_scale = zoom_aware_c_pair(target_boxes, None, c0=c0, sigma_screen=0.0)
+    loss = 1.0 - rnwd_similarity(pred_boxes, target_boxes, c_scale, s=s, eps=eps)
+    return (loss * weights).sum()
 
 
 def dpo_margin(student: PairTerms, reference: PairTerms) -> Tensor:
@@ -29,17 +73,21 @@ def dpo_margin(student: PairTerms, reference: PairTerms) -> Tensor:
 
 
 def dpo(margin: Tensor, weight: Tensor, beta: float) -> Tensor:
-    """P1, box-level DPO: ``-log sigmoid(beta * margin)`` per pair."""
+    """Box-level DPO: ``-log sigmoid(beta * margin)`` per pair."""
     return _weighted_mean(-F.logsigmoid(beta * margin), weight)
 
 
-def ipo(margin: Tensor, weight: Tensor, beta: float) -> Tensor:
-    """P2, IPO: squared distance of the margin to the target ``1 / (2 beta)``."""
-    return _weighted_mean((margin - 0.5 / beta).pow(2), weight)
+def ipo(margin: Tensor, weight: Tensor, target_margin: float = 0.5) -> Tensor:
+    """IPO: squared distance of the log-ratio margin to an explicit target ``target_margin``.
+
+    Decouples the target margin from DPO's temperature ``beta`` (fixing the inverted
+    ``1 / (2 * beta)`` scaling where small ``beta`` created huge margins).
+    """
+    return _weighted_mean((margin - target_margin).pow(2), weight)
 
 
 def set_dpo(margin: Tensor, weight: Tensor, img_idx: Tensor, num_imgs: int, beta: float) -> Tensor:
-    """P4, set-level DPO: one sigmoid over the summed pair margins of each image."""
+    """Set-level DPO: one sigmoid over the summed pair margins of each image."""
     total = margin.new_zeros(num_imgs).index_add(0, img_idx, margin * weight)
     has = margin.new_zeros(num_imgs).index_add(0, img_idx, torch.ones_like(margin)) > 0
     if not has.any():
@@ -55,19 +103,28 @@ def kto(
     beta: float,
     lambda_d: float = 1.0,
     lambda_u: float = 1.0,
-    z0: str = 'zero',
+    z0: str = 'exact_kl',
     delete_as: str = 'undesirable',
+    kl_anchor: Tensor | None = None,
 ) -> Tensor:
-    """P3, KTO: every box is judged on its own, desirable or undesirable.
+    """KTO: every box is judged on its own, desirable or undesirable.
 
-    Desirable: the chosen box of an edit / add / relabel. Undesirable: the rejected box
-    of an edit (localisation only: its class is the chosen class, which must stay up), of
-    a relabel (class only) and of a deletion. ``delete_as='background'`` instead treats
-    "background at the deleted box's points" as desirable, which keeps a gradient on a
-    confident false positive. ``z0`` is the reference point: ``'zero'`` or
-    ``'batch_mean'`` (the detached mean desirable log-ratio, floored at 0).
+    Desirable: the chosen side of an edit (localization-only when decoupled) / add /
+    relabel. Undesirable: the rejected side of an edit (localization-only), relabel
+    (class-only), or deletion (class-only). ``delete_as='background'`` instead treats
+    "background at the deleted box's points" as desirable.
+
+    ``z0`` selects the KL reference point:
+    * ``'exact_kl'`` (recommended): uses the detached closed-form Bernoulli KL anchor
+      ``kl_anchor`` (falls back to 0 when not supplied).
+    * ``'zero'``: fixed 0.
+    * ``'batch_mean'``: detached mean desirable log-ratio, floored at 0.
     """
-    r_chosen = student.chosen - reference.chosen
+    r_chosen = torch.where(
+        types == PAIR_EDIT,
+        student.w_loc - reference.w_loc,
+        student.chosen - reference.chosen,
+    )
     is_del = types == PAIR_DELETE
     r_rej = torch.where(
         types == PAIR_EDIT,
@@ -87,16 +144,169 @@ def kto(
     else:
         raise ValueError(f'unknown delete_as {delete_as!r}')
 
-    if z0 == 'batch_mean' and desirable.any():
+    if z0 == 'exact_kl':
+        ref_point = (
+            kl_anchor.detach().clamp_min(0) if kl_anchor is not None else r_chosen.new_zeros(())
+        )
+    elif z0 == 'batch_mean' and desirable.any():
         ref_point = r_chosen[desirable].mean().detach().clamp_min(0)
     elif z0 in ('zero', 'batch_mean'):
         ref_point = r_chosen.new_zeros(())
     else:
         raise ValueError(f'unknown z0 {z0!r}')
-    v_d = lambda_d * (1 - torch.sigmoid(beta * (r_chosen - ref_point)))
-    v_u = lambda_u * (1 - torch.sigmoid(beta * (ref_point - r_rej)))
+    v_d = lambda_d * torch.sigmoid(beta * (ref_point - r_chosen))
+    v_u = lambda_u * torch.sigmoid(beta * (r_rej - ref_point))
     w_d, w_u = weight * desirable, weight * undesirable
     return ((v_d * w_d).sum() + (v_u * w_u).sum()) / (w_d.sum() + w_u.sum()).clamp_min(1.0)
+
+
+def decoupled_pref_losses(
+    logits: Tensor,
+    boxes: Tensor,
+    ref_logits: Tensor,
+    ref_boxes: Tensor,
+    pairs: PairBatch,
+    *,
+    beta_loc: float = 2.0,
+    beta_cls: float = 0.3,
+    ipo_margin: float = 0.5,
+    edit_loss_type: str = 'ipo',
+    unpaired_loss_type: str = 'kto',
+    lambda_edit: float = 0.5,
+    lambda_cls_pref: float = 0.5,
+    kto_lambda_d: float = 1.0,
+    kto_lambda_u: float = 1.0,
+    c0: float = 0.5,
+    sigma_screen: float = 2.0,
+    s: float = 0.25,
+    eps: float = 1e-4,
+) -> dict[str, Tensor]:
+    """Decoupled R-NWD localization + Exact-KL KTO / Exact-Bernoulli classification losses.
+
+    Implements the audited architecture (Section 4.1 of the guide):
+    * **Edits (0):** localization-only zoom-aware R-NWD IPO or DPO (preserves QFL
+      calibration, eliminates overshoot via the W2 triangle inequality).
+    * **Deletions (1) & Additions (2):** classification-only Exact-KL KTO (zero-variance
+      closed-form Bernoulli KL anchor ``z0``) or Paired-BG DPO (eliminates repulsive
+      box-sliding and recall gradient starvation).
+    * **Relabels (3):** classification-only exact independent-Bernoulli DPO with margin
+      ``beta_cls * [(z_new - z_old) - (z_new_ref - z_old_ref)]``.
+    """
+    if edit_loss_type not in ('ipo', 'dpo'):
+        raise ValueError(f'unknown edit_loss_type {edit_loss_type!r}; expected "ipo" or "dpo"')
+    if unpaired_loss_type not in ('kto', 'dpo'):
+        raise ValueError(
+            f'unknown unpaired_loss_type {unpaired_loss_type!r}; expected "kto" or "dpo"'
+        )
+
+    zero = logits.sum() * 0.0
+    if pairs.num_pairs == 0:
+        return dict(loss_pref_edit=zero, loss_pref_cls=zero)
+
+    b_idx = pairs.img_idx[:, None]
+    z = logits[b_idx, pairs.pt_idx]
+    z_r = ref_logits[b_idx, pairs.pt_idx]
+    bx = boxes[b_idx, pairs.pt_idx]
+    bx_r = ref_boxes[b_idx, pairs.pt_idx]
+    pt_weight = pairs.pt_w * pairs.pt_mask
+    ptype = pairs.types
+    w_pair = pairs.weights
+    out: dict[str, Tensor] = dict(pref_pairs=logits.new_tensor(float(pairs.num_pairs)))
+
+    # 1. EDITS: Localization-only zoom-aware R-NWD IPO or DPO
+    is_edit = ptype == PAIR_EDIT
+    if is_edit.any():
+        zoom_e = pairs.zoom_edit[is_edit] if pairs.zoom_edit is not None else None
+        c_pair = zoom_aware_c_pair(pairs.box_w[is_edit], zoom_e, c0=c0, sigma_screen=sigma_screen)[
+            :, None
+        ]
+        bw_e = pairs.box_w[is_edit][:, None, :]
+        bl_e = pairs.box_l[is_edit][:, None, :]
+        we_pt = pt_weight[is_edit]
+
+        lw_e = _pt_wmean(rnwd_log_prob(bx[is_edit], bw_e, c_pair, s=s, eps=eps), we_pt)
+        ll_e = _pt_wmean(rnwd_log_prob(bx[is_edit], bl_e, c_pair, s=s, eps=eps), we_pt)
+        with torch.no_grad():
+            lw_er = _pt_wmean(rnwd_log_prob(bx_r[is_edit], bw_e, c_pair, s=s, eps=eps), we_pt)
+            ll_er = _pt_wmean(rnwd_log_prob(bx_r[is_edit], bl_e, c_pair, s=s, eps=eps), we_pt)
+
+        delta_loc = (lw_e - lw_er) - (ll_e - ll_er)
+        if edit_loss_type == 'ipo':
+            per_edit = (delta_loc - ipo_margin).square()
+        else:
+            per_edit = -F.logsigmoid(beta_loc * delta_loc)
+
+        out['loss_pref_edit'] = lambda_edit * _weighted_mean(per_edit, w_pair[is_edit])
+        out['pref_edit_acc'] = (delta_loc > 0).float().mean().detach()
+        out['pref_edit_chosen_drift'] = (lw_e - lw_er).mean().detach()
+    else:
+        out['loss_pref_edit'] = zero
+
+    # 2. DELETIONS, ADDITIONS, RELABELS: Classification-only
+    cls_terms: list[Tensor] = []
+    cls_weights: list[Tensor] = []
+    is_del = ptype == PAIR_DELETE
+    is_add = ptype == PAIR_ADD
+
+    def gather_cls(z_sub: Tensor, cls_ids: Tensor) -> Tensor:
+        return z_sub.gather(
+            -1, cls_ids.clamp_min(0)[:, None, None].expand(-1, z_sub.size(1), 1)
+        ).squeeze(-1)
+
+    if unpaired_loss_type == 'kto' and (is_del | is_add).any():
+        u_mask = is_del | is_add
+        cls_u = torch.where(is_del[u_mask], pairs.cls_l[u_mask], pairs.cls_w[u_mask])
+        zu = gather_cls(z[u_mask], cls_u)
+        zur = gather_cls(z_r[u_mask], cls_u)
+        wu_pt = pt_weight[u_mask]
+
+        # Exact closed-form Bernoulli KL anchor (zero MC variance, stop-gradient)
+        z0 = _pt_wmean(exact_bernoulli_kl(zu, zur), wu_pt).mean().detach()
+        out['pref_kto_kl_z0'] = z0
+
+        r_u = _pt_wmean(F.logsigmoid(zu) - F.logsigmoid(zur), wu_pt)
+        del_sub = is_del[u_mask]
+        kto_loss = torch.where(
+            del_sub,
+            kto_lambda_u * torch.sigmoid(beta_cls * (r_u - z0)),
+            kto_lambda_d * torch.sigmoid(beta_cls * (z0 - r_u)),
+        )
+        cls_terms.append(kto_loss)
+        cls_weights.append(w_pair[u_mask])
+    else:
+        if is_del.any():
+            zl = gather_cls(z[is_del], pairs.cls_l[is_del])
+            zlr = gather_cls(z_r[is_del], pairs.cls_l[is_del])
+            h_del = -beta_cls * _pt_wmean(zl - zlr, pt_weight[is_del])
+            cls_terms.append(-F.logsigmoid(h_del))
+            cls_weights.append(w_pair[is_del])
+        if is_add.any():
+            zw = gather_cls(z[is_add], pairs.cls_w[is_add])
+            zwr = gather_cls(z_r[is_add], pairs.cls_w[is_add])
+            h_add = beta_cls * _pt_wmean(zw - zwr, pt_weight[is_add])
+            cls_terms.append(-F.logsigmoid(h_add))
+            cls_weights.append(w_pair[is_add])
+
+    # 3. RELABELS: Exact Independent-Bernoulli DPO margin
+    is_rel = ptype == PAIR_RELABEL
+    if is_rel.any():
+        zn = gather_cls(z[is_rel], pairs.cls_w[is_rel])
+        zo = gather_cls(z[is_rel], pairs.cls_l[is_rel])
+        znr = gather_cls(z_r[is_rel], pairs.cls_w[is_rel])
+        zor = gather_cls(z_r[is_rel], pairs.cls_l[is_rel])
+        h_rel = beta_cls * _pt_wmean((zn - zo) - (znr - zor), pt_weight[is_rel])
+        cls_terms.append(-F.logsigmoid(h_rel))
+        cls_weights.append(w_pair[is_rel])
+        out['pref_relabel_acc'] = (h_rel > 0).float().mean().detach()
+
+    if cls_terms:
+        out['loss_pref_cls'] = lambda_cls_pref * _weighted_mean(
+            torch.cat(cls_terms), torch.cat(cls_weights)
+        )
+    else:
+        out['loss_pref_cls'] = zero
+
+    return out
 
 
 def _set_score(logits: Tensor, img: Tensor, idx: Tensor, w: Tensor, cls: Tensor) -> Tensor:
@@ -129,7 +339,7 @@ def rank(logits: Tensor, pairs: PairBatch) -> Tensor:
 
 
 def bernoulli_kl(logits: Tensor, ref_logits: Tensor, mask: Tensor) -> Tensor:
-    """B3 distillation: ``KL(sigmoid(ref) || sigmoid(student))`` summed over classes.
+    """Distillation: ``KL(sigmoid(ref) || sigmoid(student))`` summed over classes.
 
     Args:
         logits: ``(B, N, C)`` student logits.
@@ -169,6 +379,10 @@ def rwr(
     del_penalty: float = 1.0,
     del_iou: float = 0.5,
     generator: torch.Generator | None = None,
+    loc_type: str = 'rnwd',
+    c0: float = 0.5,
+    s: float = 0.25,
+    eps: float = 1e-4,
     **loc_kw: float | str | None,
 ) -> tuple[Tensor, Tensor]:
     """R1, reward-weighted regression on the detector's own candidates (one image).
@@ -184,16 +398,6 @@ def rwr(
     * Score: ``-sigmoid(z) * R``, the exact expectation of REINFORCE over the emit
       decision, with ``R = IoU - fp_penalty * [IoU < iou_thr] - del_penalty * [the
       candidate matches a deleted box]``.
-
-    Args:
-        logits: ``(N, C)`` student logits.
-        boxes: ``(N, 5)`` student decoded boxes.
-        final_boxes: ``(M, 5)`` approved boxes.
-        final_labels: ``(M,)``.
-        deleted_boxes: ``(D, 5)`` deleted AI boxes.
-
-    Returns:
-        ``(loc loss, score loss)``.
     """
     with torch.no_grad():
         best, cls = logits.sigmoid().max(-1)
@@ -201,17 +405,17 @@ def rwr(
         cls = cls[top]
         base = boxes[top].detach().clone()
         base[:, 2:4] = base[:, 2:4].clamp_min(1.0)
-        eps = torch.randn(
+        eps_n = torch.randn(
             (top.numel(), num_samples, 5), generator=generator, device=boxes.device
         ).to(boxes.dtype)
         scale = torch.sqrt(base[:, 2] * base[:, 3])[:, None]
         samples = torch.stack(
             [
-                base[:, None, 0] + noise * scale * eps[..., 0],
-                base[:, None, 1] + noise * scale * eps[..., 1],
-                base[:, None, 2] * torch.exp(noise * eps[..., 2]),
-                base[:, None, 3] * torch.exp(noise * eps[..., 3]),
-                base[:, None, 4] + noise * eps[..., 4],
+                base[:, None, 0] + noise * scale * eps_n[..., 0],
+                base[:, None, 1] + noise * scale * eps_n[..., 1],
+                base[:, None, 2] * torch.exp(noise * eps_n[..., 2]),
+                base[:, None, 3] * torch.exp(noise * eps_n[..., 3]),
+                base[:, None, 4] + noise * eps_n[..., 4],
             ],
             dim=-1,
         )
@@ -230,7 +434,16 @@ def rwr(
     loss_loc = zero
     if good.any():
         pred = boxes[top][good][:, None, :].expand(-1, num_samples, -1)
-        log_q = loc_log_prob(pred, samples[good], **loc_kw)
+        if loc_type == 'rnwd':
+            c_pair = zoom_aware_c_pair(samples[good], None, c0=c0, sigma_screen=0.0)
+            log_q = rnwd_log_prob(pred, samples[good], c_pair, s=s, eps=eps)
+        else:
+            gauss_kw = {
+                key: val
+                for key, val in loc_kw.items()
+                if key in ('alpha', 'sigma_s', 'kappa', 'size_space', 'huber_delta')
+            }
+            log_q = loc_log_prob(pred, samples[good], **gauss_kw)
         loss_loc = -(sample_w[good] * log_q).sum(1).mean()
     z = logits[top, cls]
     loss_score = -(z.sigmoid() * reward).mean() + zero

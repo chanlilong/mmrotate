@@ -43,7 +43,8 @@ run tools/rlhf/make_proxy_pref.py $DATA/val/annfiles --out data/rlhf/proxy_pref.
 run tools/rlhf/smoke_train.py configs/soda_dinov3_rlhf/b0_reference.yaml --data-root $DATA --iters 200
 B0=work_dirs/rlhf_smoke/b0_reference/iter_200.pth
 
-for arm in b1_sft b2_hardneg b3_hardneg_distill b4_rank p1_dpo p2_ipo p3_kto p4_set_dpo r1_rwr; do
+for arm in b1_sft b2_hardneg b3_hardneg_rnwd b3_hardneg_distill b4_rank \
+           p0_decoupled_rnwd p1_dpo p2_ipo p3_kto p4_set_dpo r1_rwr; do
     run tools/rlhf/smoke_train.py configs/soda_dinov3_rlhf/$arm.yaml \
         --data-root $DATA --pref data/rlhf/pref.json --load-from $B0
 done

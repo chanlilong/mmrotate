@@ -1,0 +1,11 @@
+# B3: B2 + auxiliary Rotated-NWD SFT loss (0.5 * (1 - R-NWD)) on positive priors
+# alongside RotatedIoULoss. Supplies smooth gradients for tiny rotated objects where
+# RotatedIoU vanishes.
+_base_: ./_base_/rlhf_common.yaml
+
+model:
+  bbox_head:
+    pref:
+      objective: none
+      hard_negative_weight: 5.0
+      rnwd_sft_weight: 0.5

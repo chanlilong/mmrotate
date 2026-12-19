@@ -1,0 +1,22 @@
+# Primary preference architecture (guide Section 4 & 5):
+# - Edits: localization-only zoom-aware R-NWD IPO (ipo_margin: 0.5, halts overshoot,
+#   preserves QFL score calibration).
+# - Deletions & Additions: classification-only Exact-KL KTO (closed-form zero-variance
+#   Bernoulli KL anchor z0, eliminates repulsive box-sliding and recall starvation).
+# - Relabels: classification-only Exact Independent-Bernoulli DPO (1:1 class push).
+_base_: ./_base_/rlhf_common.yaml
+
+model:
+  bbox_head:
+    pref:
+      objective: decoupled
+      edit_loss_type: ipo
+      unpaired_loss_type: kto
+      ipo_margin: 0.5
+      beta_cls: 0.3
+      lambda_edit: 0.5
+      lambda_cls_pref: 0.5
+      assign_mode: rnwd
+      max_points: 8
+      loc: {type: rnwd, c0: 0.5, sigma_screen: 2.0}
+      kto: {lambda_d: 1.0, lambda_u: 1.0, z0: exact_kl}

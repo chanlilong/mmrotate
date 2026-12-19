@@ -1,5 +1,6 @@
-# P3: B1 + KTO: boxes are judged one by one (desirable: chosen boxes, weight lambda_d;
-# undesirable: rejected and deleted boxes, weight lambda_u) instead of in pairs.
+# P3: B1 + Exact-KL KTO: boxes are judged one by one (desirable weight lambda_d,
+# undesirable weight lambda_u) anchored by the exact closed-form Bernoulli KL (z0),
+# with localization-only R-NWD edits and classification-only deletions/additions.
 _base_: ./_base_/rlhf_common.yaml
 
 model:
@@ -8,4 +9,8 @@ model:
       objective: kto
       beta: 0.3
       loss_weight: 0.5
-      kto: {lambda_d: 1.0, lambda_u: 1.0, z0: zero, delete_as: undesirable}
+      assign_mode: rnwd
+      max_points: 8
+      decoupled: true
+      loc: {type: rnwd, c0: 0.5, sigma_screen: 2.0}
+      kto: {lambda_d: 1.0, lambda_u: 1.0, z0: exact_kl, delete_as: undesirable}

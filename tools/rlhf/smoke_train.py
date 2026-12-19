@@ -113,8 +113,8 @@ def main() -> None:
     if bad:
         raise SystemExit(f'non-finite values: {bad}')
     objective = cfg.model.bbox_head.get('pref', {}).get('objective', 'none')
-    if objective != 'none' and 'loss_pref' not in report:
-        raise SystemExit(f'objective {objective!r} logged no loss_pref')
+    if objective != 'none' and not any(k.startswith('loss_pref') for k in report):
+        raise SystemExit(f'objective {objective!r} logged no loss_pref*')
 
 
 if __name__ == '__main__':
