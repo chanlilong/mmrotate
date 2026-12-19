@@ -96,6 +96,7 @@ SNAPSHOTS: tuple[str, ...] = (
         'cradiov4-h-comer-fast-slim_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml',
         'cradiov4-h-comer-fast_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml',
         'cradiov4-so400m-comer-fast-narrow384_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml',
+        'cradiov4-so400m-comer-fast-narrow512-triton_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml',
         'cradiov4-so400m-comer-fast-narrow512_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml',
         'cradiov4-so400m-comer-fast-outproj512_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml',
         'cradiov4-so400m-comer-fast_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml',
