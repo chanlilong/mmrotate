@@ -45,6 +45,18 @@ from ..timm_dinov3 import TimmViTCoMer
 from .modules import InjectorToV, to_autocast, use_amp_layer_norms
 from .straight_through import run_blocks_straight_through
 
+try:
+    from .adapter_triton import (
+        add_vit_slice,
+        cached_deform_inputs_only_one,
+        enable_triton_adapter,
+    )
+    from .vit_triton import enable_triton_vit_blocks
+
+    _HAS_TRITON = True
+except ImportError:  # pragma: no cover
+    _HAS_TRITON = False
+
 
 class CoMerFastMixin:
     """Speed switches for :class:`CRADIOv4CoMer` and its subclasses.
@@ -84,6 +96,10 @@ class CoMerFastMixin:
         tov_query: str = 'cnn',
         out_channels: Sequence[int] | None = None,
         adapter_dim: int | None = None,
+        triton_adapter: bool = False,
+        triton_vit: bool = False,
+        vit_cp_mode: str | None = None,
+        msda_deterministic: bool = False,
         **kwargs: object,
     ) -> None:
         if vit_backward not in ('exact', 'identity'):
@@ -112,6 +128,9 @@ class CoMerFastMixin:
         self.vit_backward = vit_backward
         self.vit_exact_last = vit_exact_last
         self.amp_tokens = amp_tokens
+        self.triton_adapter = bool(triton_adapter and _HAS_TRITON)
+        self.triton_vit = bool(triton_vit and _HAS_TRITON)
+        self.msda_deterministic = msda_deterministic
         norm_cfg = kwargs.get('norm_cfg') or dict(type='SyncBN', requires_grad=True)
         self._build_outputs(out_channels, norm_cfg)
 
@@ -126,6 +145,13 @@ class CoMerFastMixin:
                     cti.cfinter.query_norm = nn.Identity()
         if amp_tokens:
             use_amp_layer_norms(self.interactions)
+        if self.triton_adapter:
+            enable_triton_adapter(self.interactions, deterministic=msda_deterministic)
+        if self.triton_vit:
+            cp_mode = vit_cp_mode or ('all' if getattr(self.vit, 'with_cp', False) else 'none')
+            enable_triton_vit_blocks(self.vit, cp_mode=cp_mode)
+        elif vit_cp_mode is not None:
+            raise ValueError('vit_cp_mode requires triton_vit=True')
 
     def _build_vit(self, vit_cfg: dict | None, with_cp: bool) -> nn.Module:
         vit = super()._build_vit(vit_cfg, with_cp)
@@ -211,10 +237,15 @@ class CoMerFastMixin:
         """
         layer: CTIBlock = self.interactions[i]
         if layer.use_CTI_toV:
-            ref, shapes, starts = deform_inputs_only_one(x, H * 16, W * 16)
-            c = layer._mrfp(c, H, W)
-            n1, n2 = H * W * 4, H * W * 5
-            c = torch.cat([c[:, :n1], c[:, n1:n2] + xc, c[:, n2:]], dim=1)
+            if self.triton_adapter and x.is_cuda:
+                ref, shapes, starts, _ = cached_deform_inputs_only_one(H, W, str(x.device))
+                c = layer._mrfp(c, H, W)
+                c = add_vit_slice(c, xc)
+            else:
+                ref, shapes, starts = deform_inputs_only_one(x, H * 16, W * 16)
+                c = layer._mrfp(c, H, W)
+                n1, n2 = H * W * 4, H * W * 5
+                c = torch.cat([c[:, :n1], c[:, n1:n2] + xc, c[:, n2:]], dim=1)
             x = layer.cti_tov(
                 query=x,
                 reference_points=ref,
@@ -246,7 +277,10 @@ class CoMerFastMixin:
         pad_h, pad_w = (-in_h) % 32, (-in_w) % 32
         if pad_h or pad_w:
             x = F.pad(x, (0, pad_w, 0, pad_h))
-        deform_inputs1, deform_inputs2 = deform_inputs(x)
+        if self.triton_adapter and self.vit_down is not None and x.is_cuda:
+            deform_inputs1 = deform_inputs2 = (None, None, None)
+        else:
+            deform_inputs1, deform_inputs2 = deform_inputs(x)
 
         c1, c2, c3, c4 = self.spm(x)
         c2, c3, c4 = self._add_level_embed(c2, c3, c4)
@@ -276,14 +310,23 @@ class CoMerFastMixin:
                 x, xc, c = self._narrow_stage(i, x, xc, c, run_blocks, deform_inputs2, H, W)
 
         n2, n3 = c2.size(1), c3.size(1)
-        c2 = c[:, :n2].transpose(1, 2).reshape(bs, dim, H * 2, W * 2)
-        c3 = c[:, n2 : n2 + n3].transpose(1, 2).reshape(bs, dim, H, W)
-        c4 = c[:, n2 + n3 :].transpose(1, 2).reshape(bs, dim, H // 2, W // 2)
+        if self.triton_adapter and c.is_cuda:
+            # Zero-copy channels_last (NHWC) views instead of transpose().reshape() copies.
+            c2 = c[:, :n2].view(bs, H * 2, W * 2, dim).permute(0, 3, 1, 2)
+            c3 = c[:, n2 : n2 + n3].view(bs, H, W, dim).permute(0, 3, 1, 2)
+            c4 = c[:, n2 + n3 :].view(bs, H // 2, W // 2, dim).permute(0, 3, 1, 2)
+        else:
+            c2 = c[:, :n2].transpose(1, 2).reshape(bs, dim, H * 2, W * 2)
+            c3 = c[:, n2 : n2 + n3].transpose(1, 2).reshape(bs, dim, H, W)
+            c4 = c[:, n2 + n3 :].transpose(1, 2).reshape(bs, dim, H // 2, W // 2)
         if self.up is not None and c1 is not None:
             c1 = self.up(c2) + c1
 
         if self.add_vit_feature:
-            x3 = xc.transpose(1, 2).reshape(bs, dim, H, W)
+            if self.triton_adapter and xc.is_cuda:
+                x3 = xc.view(bs, H, W, dim).permute(0, 3, 1, 2)
+            else:
+                x3 = xc.transpose(1, 2).reshape(bs, dim, H, W)
             x2 = F.interpolate(x3, scale_factor=2, mode='bilinear', align_corners=False)
             x4 = F.interpolate(x3, scale_factor=0.5, mode='bilinear', align_corners=False)
             c2, c3, c4 = c2 + x2, c3 + x3, c4 + x4

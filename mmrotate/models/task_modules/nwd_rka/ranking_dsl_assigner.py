@@ -12,8 +12,15 @@ from torch import Tensor
 from mmrotate.registry import TASK_UTILS
 
 from ..chunked_dsl import ChunkedDynamicSoftLabelAssigner, topk_per_gt_mask
-from .nwd_calculator import to_box_tensor
+from .nwd_calculator import RBboxNWD2D, to_box_tensor
 from .ranking_assigner import point_priors_to_boxes
+
+try:
+    from .nwd_rka_triton import triton_inside_any_gt, triton_topk_per_gt_nwd
+
+    _HAS_TRITON = True
+except ImportError:  # pragma: no cover
+    _HAS_TRITON = False
 
 
 @TASK_UTILS.register_module()
@@ -51,17 +58,36 @@ class RankingDynamicSoftLabelAssigner(ChunkedDynamicSoftLabelAssigner):
         rka_prior_scale: float = 4.0,
         rka_calculator: dict | None = None,
         chunk_budget_mb: float | None = 1024.0,
+        use_triton: bool = True,
         **kwargs: object,
     ) -> None:
         super().__init__(chunk_budget_mb=chunk_budget_mb, **kwargs)
         self.rka_topk = rka_topk
         self.rka_prior_scale = rka_prior_scale
         self.rka_calculator = TASK_UTILS.build(rka_calculator or dict(type='RBboxNWD2D'))
+        self.use_triton = use_triton
 
     def candidate_mask(
         self, priors: Tensor, gt_bboxes: BaseBoxes | Tensor, num_bboxes: int
     ) -> Tensor:
         """Priors inside a GT, plus every GT's ``rka_topk`` priors by NWD (RKA)."""
+        if (
+            self.use_triton
+            and _HAS_TRITON
+            and priors.is_cuda
+            and isinstance(self.rka_calculator, RBboxNWD2D)
+        ):
+            gt_tensor = to_box_tensor(gt_bboxes)
+            if gt_tensor.size(-1) == 5:
+                is_in_gts = triton_inside_any_gt(priors[:, :2], gt_tensor)
+            else:
+                is_in_gts = super().candidate_mask(priors, gt_bboxes, num_bboxes)
+            is_rka = triton_topk_per_gt_nwd(
+                point_priors_to_boxes(priors, self.rka_prior_scale),
+                gt_tensor,
+                min(self.rka_topk, num_bboxes),
+            )
+            return is_in_gts | is_rka
         is_in_gts = super().candidate_mask(priors, gt_bboxes, num_bboxes)
         is_rka = topk_per_gt_mask(
             point_priors_to_boxes(priors, self.rka_prior_scale),

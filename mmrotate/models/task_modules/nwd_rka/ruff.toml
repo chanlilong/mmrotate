@@ -18,3 +18,4 @@ known-first-party = ["mmrotate"]
 # Triton JIT kernel arguments are left unannotated: Triton derives argument
 # specialisation from annotations, so only tl.constexpr ones carry a hint.
 "nwd_nms_triton.py" = ["ANN001"]
+"nwd_rka_triton.py" = ["ANN001"]

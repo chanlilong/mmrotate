@@ -1,0 +1,26 @@
+# Triton-accelerated narrow-512 C-RADIOv4-SO400M fast CoMer: exact same
+# architecture, parameters and state-dict keys as the narrow512 config, with
+# zero algorithm shortcuts.
+#
+# Speedups come purely from Triton kernels and exact system optimizations:
+# - triton_adapter: MSDA Triton v2 (level-looped fwd, zero GPU->CPU sync,
+#   2x2 tiled deterministic bwd for dense CTIs, single-pass atomic bwd for
+#   sparse InjectorToV), fused token-native DWConv3x3+GELU and split 3x3/5x5
+#   DWConv+NHWC BN (MRFP), fused Residual+AmpLayerNorm, zero-copy-backward
+#   AddViT, cached deform_inputs, and fused offset+logit projections.
+# - triton_vit: fused Residual+LayerNorm (fp32 stats in registers, bf16 I/O)
+#   inside the frozen SO400M blocks (~2.5 GB VRAM saved without checkpointing).
+# - vit_with_cp: false, with_cp: false (eliminates 204 ms checkpoint recompute;
+#   fits comfortably at batch 2 on 24 GB GPUs and batch 4 on 46+ GB GPUs).
+# - RankingDynamicSoftLabelAssigner automatically uses fused Triton kernels
+#   (inside_any_gt + topk_per_gt_nwd) on CUDA.
+# Analysis and before/after measurements:
+# mmrotate/models/backbones/comer_fast/TRITON_KERNEL_ANALYSIS.md.
+_base_: ./cradiov4-so400m-comer-fast-narrow512_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml
+
+model:
+  backbone:
+    triton_adapter: true
+    triton_vit: true
+    vit_with_cp: false
+    with_cp: false

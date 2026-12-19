@@ -14,3 +14,8 @@ ignore = ["N803", "N806", "N812"]
 [lint.isort]
 known-first-party = ["mmrotate"]
 
+[lint.per-file-ignores]
+# Triton JIT kernel arguments are left unannotated: Triton derives argument
+# specialisation from annotations, so only tl.constexpr ones carry a hint.
+"*_triton*.py" = ["ANN001"]
+
