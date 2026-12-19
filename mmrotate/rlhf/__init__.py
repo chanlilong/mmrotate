@@ -32,6 +32,7 @@ from .telemetry import (
     parquet_image_names,
     parse_class_map,
     poly_iou,
+    poly_w2_distance,
     read_parquet_rows,
 )
 from .transforms import LoadUnviewedMask, PackPrefDetInputs, PrefRandomRotate, PrefRotate
@@ -60,6 +61,7 @@ __all__ = [
     'parquet_image_names',
     'parse_class_map',
     'poly_iou',
+    'poly_w2_distance',
     'read_parquet_rows',
     'rnwd_log_prob',
     'rnwd_similarity',

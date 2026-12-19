@@ -77,8 +77,10 @@ class LoadUnviewedMask(BaseTransform):
         elif viewport is not None:
             mask = np.ones((h, w), dtype=np.uint8)
             for item in viewport:
-                dwell = float(item.get('dwell_s', self.min_dwell_s))
-                zoom = float(item.get('max_zoom', self.min_zoom))
+                dwell_raw = item.get('dwell_s')
+                zoom_raw = item.get('max_zoom')
+                dwell = self.min_dwell_s if dwell_raw is None else float(dwell_raw)
+                zoom = self.min_zoom if zoom_raw is None else float(zoom_raw)
                 if dwell >= self.min_dwell_s and zoom >= self.min_zoom:
                     cv2.fillPoly(mask, [_poly_to_pts(item['poly'])], 0)
 

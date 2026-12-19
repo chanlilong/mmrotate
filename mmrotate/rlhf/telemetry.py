@@ -148,6 +148,78 @@ def poly_iou(p: Sequence[float], q: Sequence[float]) -> float:
     return area_i / union if union > 0 else 0.0
 
 
+def _quad_to_rbox(poly: Sequence[float]) -> tuple[float, float, float, float, float]:
+    """Convert a 4-corner quad ``[x1, y1, ..., x4, y4]`` to ``(cx, cy, w, h, theta)``."""
+    x1, y1, x2, y2, x3, y3, x4, y4 = (float(v) for v in poly[:8])
+    cx = (x1 + x2 + x3 + x4) * 0.25
+    cy = (y1 + y2 + y3 + y4) * 0.25
+    e1x = 0.5 * ((x2 - x1) + (x3 - x4))
+    e1y = 0.5 * ((y2 - y1) + (y3 - y4))
+    e2x = 0.5 * ((x3 - x2) + (x4 - x1))
+    e2y = 0.5 * ((y3 - y2) + (y4 - y1))
+    w = max(math.hypot(e1x, e1y), 1e-3)
+    h = max(math.hypot(e2x, e2y), 1e-3)
+    theta = math.atan2(e1y, e1x)
+    return cx, cy, w, h, theta
+
+
+def poly_w2_distance(p: Sequence[float], q: Sequence[float], s: float = 0.25) -> float:
+    """Exact closed-form 2D rotated 2-Wasserstein distance between two 4-corner quads.
+
+    Matches :func:`mmrotate.rlhf.likelihood.rotated_w2_distance` in float64 without
+    requiring PyTorch. Exactly invariant to corner cyclic shifts, winding order,
+    ``pi/2`` edge swaps, and arbitrary rotations of exact squares.
+    """
+    cx1, cy1, w1, h1, t1 = _quad_to_rbox(p)
+    cx2, cy2, w2, h2, t2 = _quad_to_rbox(q)
+    dth = t1 - t2
+    c2 = math.cos(dth) ** 2
+    s2 = math.sin(dth) ** 2
+    w1_sq, h1_sq = w1 * w1, h1 * h1
+    w2_sq, h2_sq = w2 * w2, h2 * h2
+    tr_s1s2 = (w1_sq * w2_sq + h1_sq * h2_sq) * c2 + (w1_sq * h2_sq + h1_sq * w2_sq) * s2
+    det_term = 2.0 * w1 * h1 * w2 * h2
+    cross = math.sqrt(max(tr_s1s2 + det_term, 0.0))
+    shape_sq = max(w1_sq + h1_sq + w2_sq + h2_sq - 2.0 * cross, 0.0)
+    return math.sqrt((cx1 - cx2) ** 2 + (cy1 - cy2) ** 2 + s * shape_sq)
+
+
+def _row_zoom(row: Row) -> float | None:
+    zoom_val = row.get('zoom_edit')
+    if _is_missing(zoom_val):
+        zoom_val = row.get('zoom')
+    if _is_missing(zoom_val):
+        return None
+    z = float(zoom_val)
+    return round(z, 4) if math.isfinite(z) and z > 0 else None
+
+
+def _pair_weight(
+    row: Row,
+    base: float,
+    use_reliability_weight: bool,
+    reliability_floor: float,
+) -> float:
+    if not use_reliability_weight:
+        return round(base, 4)
+    rel_raw = row.get('annotator_reliability')
+    if _is_missing(rel_raw):
+        return round(base, 4)
+    rel = float(rel_raw)
+    if not math.isfinite(rel):
+        return round(base, 4)
+    return round(base * max(rel, reliability_floor), 4)
+
+
+def _parse_model_classes(val: object) -> list[str]:
+    if _is_missing(val):
+        return []
+    raw = json.loads(val) if isinstance(val, str) else _to_plain(val)
+    if isinstance(raw, (list, tuple)):
+        return [str(c) for c in raw if c]
+    return []
+
+
 def parse_class_map(specs: Iterable[str]) -> dict[str, list[str]]:
     """``['vehicle=small-vehicle,large-vehicle']`` -> ``{'vehicle': [...]}``."""
     out: dict[str, list[str]] = {}
@@ -234,11 +306,17 @@ def convert_telemetry(
     classes: Sequence[str] = SODA_A_CLASSES,
     class_map: Mapping[str, Sequence[str]] | None = None,
     jitter_iou: float = 0.95,
+    jitter_screen_px: float | None = 2.0,
     conflict: str = 'ignore',
     conflict_iou: float = 0.5,
     dedupe_iou: float = 0.5,
     fn_per_job: bool = False,
     include_unshown: bool = False,
+    use_reliability_weight: bool = True,
+    reliability_floor: float = 0.1,
+    finished_only: bool = True,
+    services: Sequence[str] | None = None,
+    exclude_image_annotators: Sequence[int] | None = None,
     group_by: str = 'basename',
 ) -> dict[str, Any]:
     """Fold ``ai_sets`` telemetry into per-image preference records in memory.
@@ -250,7 +328,11 @@ def convert_telemetry(
         class_map: Optional mapping from telemetry class/prompt name to dataset classes,
             e.g. ``{'vehicle': ['small-vehicle', 'large-vehicle']}``.
         jitter_iou: Minimum IoU for a matched AI box to be treated as an accept rather
-            than an edit pair.
+            than an edit pair when ``zoom_edit`` is absent (or ``jitter_screen_px`` is
+            ``None``).
+        jitter_screen_px: Screen-pixel rotated-W2 jitter threshold (``W2 * zoom_edit``)
+            applied whenever ``zoom_edit > 0`` is logged (per ``RLHF_DPO_GUIDE.md``
+            Part 4.1). Set to ``None`` to always use ``jitter_iou``.
         conflict: ``'ignore'`` drops a deletion overlapping an unresolved AI box;
             ``'delete'`` keeps it.
         conflict_iou: IoU threshold for unresolved-box conflict detection.
@@ -258,6 +340,15 @@ def convert_telemetry(
         fn_per_job: Keep per-job ``fn`` flags as additions even when another job proposed
             the same approved box.
         include_unshown: Include AI rows with ``shown == False``.
+        use_reliability_weight: Multiply pair weights by ``annotator_reliability`` when
+            present (clamped below at ``reliability_floor``).
+        reliability_floor: Minimum reliability multiplier when ``use_reliability_weight``
+            is enabled.
+        finished_only: Skip rows whose ``cell_finished`` column is explicitly ``False``.
+        services: Optional allowlist of ``service`` names to keep.
+        exclude_image_annotators: Optional annotator IDs to hold out at the **image**
+            level (drops whole images touched by those annotators so ``final_instances``
+            is never partially hollowed out).
         group_by: ``'basename'`` groups rows by ``os.path.basename(image_path)``;
             ``'image_path'`` groups by the full ``image_path`` string.
     """
@@ -269,10 +360,24 @@ def convert_telemetry(
     rows = read_parquet_rows(source)
     norm_class_map = {k: list(v) for k, v in (class_map or {}).items()}
     class_order = list(classes)
+    service_set = None if services is None else set(services)
+    excluded_annotators = (
+        None if exclude_image_annotators is None else {int(a) for a in exclude_image_annotators}
+    )
     stats: Counter[str] = Counter()
 
     by_image: dict[str, list[Row]] = defaultdict(list)
     for row in rows:
+        if finished_only:
+            cf = row.get('cell_finished')
+            if not _is_missing(cf) and not bool(cf):
+                stats['skipped_unfinished_cell'] += 1
+                continue
+        if service_set is not None:
+            svc = row.get('service')
+            if _is_missing(svc) or str(svc) not in service_set:
+                stats['skipped_service'] += 1
+                continue
         raw_path = str(row['image_path'])
         key = osp.basename(raw_path) if group_by == 'basename' else raw_path
         by_image[key].append(row)
@@ -280,6 +385,16 @@ def convert_telemetry(
     data_list: list[dict[str, Any]] = []
     for image_key in sorted(by_image):
         img_rows = by_image[image_key]
+        if excluded_annotators is not None:
+            img_annotators = {
+                int(float(r['annotator_id']))
+                for r in img_rows
+                if not _is_missing(r.get('annotator_id'))
+            }
+            if img_annotators & excluded_annotators:
+                stats['images_excluded_annotator'] += 1
+                continue
+
         raw_image_path = str(img_rows[0]['image_path'])
         file_name = osp.basename(raw_image_path)
         ai_rows = [r for r in img_rows if r['set'] == 'ai']
@@ -301,6 +416,12 @@ def convert_telemetry(
             final[aid] = dict(id=aid, poly=_poly(r), label=labels[0], origin='accepted')
 
         reviewed: set[str] = set()
+        for r in img_rows:
+            for mc in _parse_model_classes(r.get('model_classes')):
+                reviewed.update(map_class(mc, class_order, norm_class_map))
+            prompt_val = r.get('prompt')
+            if not _is_missing(prompt_val) and str(prompt_val):
+                reviewed.update(map_class(str(prompt_val), class_order, norm_class_map))
         for r in ai_rows:
             reviewed.update(map_class(str(r['class_name']), class_order, norm_class_map))
         reviewed.update(f['label'] for f in final.values())
@@ -320,6 +441,7 @@ def convert_telemetry(
             score_raw = r.get('score')
             score = None if _is_missing(score_raw) else round(float(score_raw), 4)
             poly = _poly(r)
+            zoom_edit = _row_zoom(r)
             if label == 'fp':
                 if conflict == 'ignore' and any(
                     poly_iou(poly, g['poly']) >= conflict_iou for g in ignores
@@ -329,7 +451,9 @@ def convert_telemetry(
                 if not ai_classes:
                     stats['delete_dropped_unmapped_class'] += 1
                     continue
-                deletes.append(dict(poly=poly, classes=ai_classes, score=score))
+                deletes.append(
+                    dict(poly=poly, classes=ai_classes, score=score, zoom_edit=zoom_edit, row=r)
+                )
             elif label in ACCEPT_LABELS and not _is_missing(r.get('partner_id')):
                 chosen = final.get(str(int(float(r['partner_id']))))
                 if chosen is None:
@@ -339,32 +463,65 @@ def convert_telemetry(
                 iou = poly_iou(poly, chosen['poly']) if _is_missing(iou_raw) else float(iou_raw)
                 # A prompt spanning several classes carries no class verdict of its own.
                 ai_label = ai_classes[0] if len(ai_classes) == 1 else chosen['label']
-                zoom_val = r.get('zoom_edit')
-                if _is_missing(zoom_val):
-                    zoom_val = r.get('zoom')
-                zoom_edit = None if _is_missing(zoom_val) else round(float(zoom_val), 4)
-                if iou >= jitter_iou:
+                used_screen_jitter = (
+                    jitter_screen_px is not None and zoom_edit is not None and zoom_edit > 0
+                )
+                if used_screen_jitter:
+                    assert jitter_screen_px is not None and zoom_edit is not None
+                    is_geom_jitter = (
+                        poly_w2_distance(poly, chosen['poly']) * zoom_edit < jitter_screen_px
+                    )
+                else:
+                    is_geom_jitter = iou >= jitter_iou
+
+                weight = _pair_weight(r, 1.0, use_reliability_weight, reliability_floor)
+                if is_geom_jitter:
                     if ai_label == chosen['label']:
                         stats['accept'] += 1
+                        if used_screen_jitter:
+                            stats['accept_screen_jitter'] += 1
                         continue
-                    kind = 'relabel'
-                    rejected = dict(poly=chosen['poly'], label=ai_label, score=score)
+                    rel_pair: dict[str, Any] = dict(
+                        type='relabel',
+                        weight=weight,
+                        edit_iou=round(iou, 4),
+                        chosen=chosen['id'],
+                        chosen_label=chosen['label'],
+                        rejected=dict(poly=chosen['poly'], label=ai_label, score=score),
+                    )
+                    if zoom_edit is not None:
+                        rel_pair['zoom_edit'] = zoom_edit
+                    pairs.append(rel_pair)
+                    stats['relabel'] += 1
                 else:
-                    kind = 'edit'
-                    rejected = dict(poly=poly, label=ai_label, score=score)
                     chosen['origin'] = 'edited'
-                pair_rec: dict[str, Any] = dict(
-                    type=kind,
-                    weight=1.0,
-                    edit_iou=round(iou, 4),
-                    chosen=chosen['id'],
-                    chosen_label=chosen['label'],
-                    rejected=rejected,
-                )
-                if zoom_edit is not None:
-                    pair_rec['zoom_edit'] = zoom_edit
-                pairs.append(pair_rec)
-                stats[kind] += 1
+                    edit_pair: dict[str, Any] = dict(
+                        type='edit',
+                        weight=weight,
+                        edit_iou=round(iou, 4),
+                        chosen=chosen['id'],
+                        chosen_label=chosen['label'],
+                        rejected=dict(poly=poly, label=ai_label, score=score),
+                    )
+                    if zoom_edit is not None:
+                        edit_pair['zoom_edit'] = zoom_edit
+                    pairs.append(edit_pair)
+                    stats['edit'] += 1
+                    # Under decoupled heads, edit pairs are localization-only; emit an
+                    # accompanying relabel pair when the unambiguous class also changed.
+                    if ai_label != chosen['label']:
+                        rel_pair = dict(
+                            type='relabel',
+                            weight=weight,
+                            edit_iou=round(iou, 4),
+                            chosen=chosen['id'],
+                            chosen_label=chosen['label'],
+                            rejected=dict(poly=chosen['poly'], label=ai_label, score=score),
+                        )
+                        if zoom_edit is not None:
+                            rel_pair['zoom_edit'] = zoom_edit
+                        pairs.append(rel_pair)
+                        stats['relabel'] += 1
             elif label != 'unresolved':
                 stats[f'ai_skipped_{label}'] += 1
 
@@ -377,17 +534,20 @@ def convert_telemetry(
             merged.append(d)
         for d in merged:
             stats['delete_boxes'] += 1
+            base_w = 1.0 / len(d['classes'])
+            del_w = _pair_weight(d['row'], base_w, use_reliability_weight, reliability_floor)
             for name in d['classes']:
-                pairs.append(
-                    dict(
-                        type='delete',
-                        weight=round(1.0 / len(d['classes']), 4),
-                        edit_iou=None,
-                        chosen=None,
-                        chosen_label=None,
-                        rejected=dict(poly=d['poly'], label=name, score=d['score']),
-                    )
+                del_pair: dict[str, Any] = dict(
+                    type='delete',
+                    weight=del_w,
+                    edit_iou=None,
+                    chosen=None,
+                    chosen_label=None,
+                    rejected=dict(poly=d['poly'], label=name, score=d['score']),
                 )
+                if d['zoom_edit'] is not None:
+                    del_pair['zoom_edit'] = d['zoom_edit']
+                pairs.append(del_pair)
                 stats['delete'] += 1
 
         added: set[str] = set()
@@ -400,16 +560,18 @@ def convert_telemetry(
                 continue
             added.add(aid)
             final[aid]['origin'] = 'added'
-            pairs.append(
-                dict(
-                    type='add',
-                    weight=1.0,
-                    edit_iou=None,
-                    chosen=aid,
-                    chosen_label=final[aid]['label'],
-                    rejected=None,
-                )
+            add_pair: dict[str, Any] = dict(
+                type='add',
+                weight=_pair_weight(r, 1.0, use_reliability_weight, reliability_floor),
+                edit_iou=None,
+                chosen=aid,
+                chosen_label=final[aid]['label'],
+                rejected=None,
             )
+            add_zoom = _row_zoom(r)
+            if add_zoom is not None:
+                add_pair['zoom_edit'] = add_zoom
+            pairs.append(add_pair)
             stats['add'] += 1
 
         for i, pair in enumerate(pairs):
@@ -439,6 +601,7 @@ def convert_telemetry(
     metainfo: dict[str, Any] = dict(
         classes=class_order,
         jitter_iou=jitter_iou,
+        jitter_screen_px=jitter_screen_px,
         conflict=conflict,
         class_map=norm_class_map,
         stats=dict(sorted(stats.items())),

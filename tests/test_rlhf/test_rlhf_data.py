@@ -409,6 +409,28 @@ def test_load_unviewed_mask_from_png_and_polygons(tmp_path: Path) -> None:
     )
     assert res_poly['gt_seg_map'][50, 50] == 1 and res_poly['gt_seg_map'][10, 10] == 0
 
+    # Viewport entries with JSON null (None) dwell_s / max_zoom or cell-window fallback
+    res_null = LoadUnviewedMask(min_dwell_s=0.5, min_zoom=0.0).transform(
+        dict(
+            img_shape=(SIZE, SIZE),
+            pref=dict(
+                viewport_coverage=[
+                    dict(poly=[[0, 0], [32, 0], [32, 64], [0, 64]], max_zoom=None, dwell_s=None),
+                    dict(poly=[[32, 0], [64, 0], [64, 32], [32, 32]], source='cell'),
+                ]
+            ),
+        )
+    )
+    assert res_null['gt_seg_map'][10, 10] == 0
+    assert res_null['gt_seg_map'][10, 48] == 0
+    assert res_null['gt_seg_map'][48, 48] == 1  # bottom-right quadrant unviewed
+
+    # Empty viewport_coverage (no finished cells) marks entire image unviewed
+    res_empty = LoadUnviewedMask().transform(
+        dict(img_shape=(SIZE, SIZE), pref=dict(viewport_coverage=[]))
+    )
+    assert int(res_empty['gt_seg_map'].sum()) == SIZE * SIZE
+
 
 def test_pack_without_pref_is_the_stock_pack() -> None:
     results = dict(
@@ -454,3 +476,128 @@ def test_holdout_dataset(tmp_path: Path) -> None:
     assert len(DATASETS.build(dict(cfg))) == 3
     kept = DATASETS.build(dict(cfg, exclude_img_prefixes=['00012__']))
     assert [kept.get_data_info(i)['img_id'] for i in range(len(kept))] == ['00013__800__0___0']
+
+
+def test_pref_dataset_end_to_end_with_qgis_annotations_schema(tmp_path: Path) -> None:
+    """Verify a full 53-column qgis_annotations ai_sets.parquet loads through PrefDOTADataset."""
+    pa = pytest.importorskip('pyarrow')
+    pq = pytest.importorskip('pyarrow.parquet')
+    register_all_modules()
+
+    vp_json = json.dumps(
+        [
+            dict(
+                poly=[[0.0, 0.0], [32.0, 0.0], [32.0, 64.0], [0.0, 64.0]],
+                max_zoom=2.5,
+                dwell_s=4.2,
+                source='viewport',
+            ),
+            dict(
+                poly=[[32.0, 0.0], [64.0, 0.0], [64.0, 32.0], [32.0, 32.0]],
+                source='cell',
+            ),
+        ]
+    )
+
+    def qgis_row(
+        set_: str,
+        label: str,
+        ann: int,
+        cls: str,
+        poly: list[float],
+        **extra: object,
+    ) -> dict[str, object]:
+        row: dict[str, object] = dict(
+            set=set_,
+            rlhf_label=label,
+            det_job=1,
+            service='rtmdet',
+            prompt='',
+            model_fingerprint='a' * 64,
+            experiment_id=None,
+            arm_id=None,
+            image_id=1,
+            image_path='/mnt/share/images/tile.jpg',
+            cell_id=10,
+            cell_row=0,
+            cell_col=0,
+            annotation_id=ann,
+            source='model' if set_ == 'ai' else 'human',
+            status='done',
+            det_outcome='kept',
+            shown=True,
+            revealed_by_lasso=None,
+            revealed_by=None,
+            score=0.82,
+            class_name=cls,
+            partner_id=None,
+            iou=None,
+            geometry_wkt=None,
+            image_width=SIZE,
+            image_height=SIZE,
+            cell_finished=True,
+            cell_x0=0.0,
+            cell_y0=0.0,
+            cell_x1=float(SIZE),
+            cell_y1=float(SIZE),
+            model_classes=json.dumps(['airplane', 'helicopter', 'small-vehicle', 'large-vehicle']),
+            viewport_coverage=vp_json,
+            zoom_edit=2.5,
+            view_dwell_s=4.2,
+            view_img_frac=0.5,
+            decision_action='adjust',
+            decision_at='2026-12-19T12:00:00+00:00',
+            decision_duration_ms=1200,
+            pass_no=1,
+            annotator_id=7,
+            annotator_reliability=0.85,
+            n_reviews=1,
+            n_annotators=1,
+        )
+        row.update(dict(zip(POLY_KEYS, poly, strict=True)))
+        row.update(extra)
+        return row
+
+    rows = [
+        # Combined edit + relabel (box moved AND class changed)
+        qgis_row('approved', 'tp_corrected', 1, 'small-vehicle/car', _poly(20, 20), partner_id=1.0),
+        qgis_row('ai', 'tp_corrected', 1, 'large-vehicle', _poly(24, 21), partner_id=1.0, iou=0.55),
+        # Deleted FP
+        qgis_row('ai', 'fp', 2, 'helicopter', _poly(48, 16), status='deleted', zoom_edit=1.8),
+        # Unfinished cell row -> filtered out by finished_only=True
+        qgis_row('ai', 'fp', 3, 'airplane', _poly(48, 48), status='deleted', cell_finished=False),
+    ]
+    (tmp_path / 'images').mkdir(exist_ok=True)
+    mmcv.imwrite(np.zeros((SIZE, SIZE, 3), dtype=np.uint8), str(tmp_path / 'images' / 'tile.jpg'))
+    pq_path = tmp_path / 'project-ai-sets.parquet'
+    pq.write_table(pa.Table.from_pylist(rows), pq_path)
+
+    pipeline = [
+        dict(type='mmdet.LoadImageFromFile'),
+        dict(type='LoadUnviewedMask', min_dwell_s=0.5, min_zoom=0.0),
+        dict(type='mmdet.LoadAnnotations', with_bbox=True, box_type='qbox'),
+        dict(type='ConvertBoxType', box_type_mapping=dict(gt_bboxes='rbox')),
+        dict(type='PackPrefDetInputs'),
+    ]
+    ds = DATASETS.build(
+        dict(
+            type='PrefDOTADataset',
+            ann_file=str(pq_path),
+            data_prefix=dict(img_path=str(tmp_path / 'images')),
+            metainfo=dict(classes=CLASSES),
+            pipeline=pipeline,
+        )
+    )
+    sample = ds[0]['data_samples']
+    # All 4 model classes are marked reviewed (even airplane with 0 surviving boxes)
+    assert sample.reviewed_classes == (0, 1, 2, 3)
+    # 3 pairs: edit + relabel (from combined correction) + delete (unfinished row skipped)
+    table = sample.pref_instances
+    assert table.types.tolist() == [PAIR_EDIT, PAIR_RELABEL, PAIR_DELETE]
+    assert table.weights.tolist() == pytest.approx([0.85, 0.85, 0.85])
+    assert table.zoom_edit.tolist() == pytest.approx([2.5, 2.5, 1.8])
+    # Spatial unviewed_mask: left + top-right cell-fallback viewed (0), bottom-right unviewed (1)
+    u_mask = sample.unviewed_mask.data[0]
+    assert u_mask[10, 10].item() == 0
+    assert u_mask[10, 48].item() == 0
+    assert u_mask[48, 48].item() == 1

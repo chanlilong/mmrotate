@@ -21,6 +21,7 @@ from mmrotate.rlhf.telemetry import (
     map_class,
     parse_class_map,
     poly_iou,
+    poly_w2_distance,
 )
 from mmrotate.rlhf.telemetry import (
     convert_telemetry as convert,
@@ -34,6 +35,7 @@ __all__ = [
     'map_class',
     'parse_class_map',
     'poly_iou',
+    'poly_w2_distance',
 ]
 
 
@@ -49,24 +51,38 @@ def parse_args() -> argparse.Namespace:
         help='telemetry class -> dataset classes, e.g. vehicle=small-vehicle,large-vehicle',
     )
     parser.add_argument('--jitter-iou', type=float, default=0.95)
+    parser.add_argument(
+        '--jitter-screen-px',
+        type=float,
+        default=2.0,
+        help='screen-pixel W2 jitter threshold when zoom_edit is logged (<=0 disables)',
+    )
     parser.add_argument('--conflict', choices=('ignore', 'delete'), default='ignore')
     parser.add_argument('--dedupe-iou', type=float, default=0.5)
     parser.add_argument('--fn-per-job', action='store_true')
     parser.add_argument('--include-unshown', action='store_true')
+    parser.add_argument('--no-reliability-weight', action='store_true')
+    parser.add_argument('--include-unfinished', action='store_true')
+    parser.add_argument('--services', nargs='*', default=None)
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    screen_px = args.jitter_screen_px if args.jitter_screen_px > 0 else None
     result = convert(
         args.parquet,
         classes=args.classes,
         class_map=parse_class_map(args.ai_class_map),
         jitter_iou=args.jitter_iou,
+        jitter_screen_px=screen_px,
         conflict=args.conflict,
         dedupe_iou=args.dedupe_iou,
         fn_per_job=args.fn_per_job,
         include_unshown=args.include_unshown,
+        use_reliability_weight=not args.no_reliability_weight,
+        finished_only=not args.include_unfinished,
+        services=args.services,
     )
     for key, value in result['metainfo']['stats'].items():
         print(f'{key:36s} {value}')

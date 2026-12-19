@@ -60,21 +60,35 @@ class PrefDOTADataset(DOTADataset):
         type_weights: Mapping[str, float] | None = None,
         class_map: Mapping[str, Sequence[str]] | None = None,
         jitter_iou: float = 0.95,
+        jitter_screen_px: float | None = 2.0,
         conflict: str = 'ignore',
         conflict_iou: float = 0.5,
         dedupe_iou: float = 0.5,
         fn_per_job: bool = False,
         include_unshown: bool = False,
+        use_reliability_weight: bool = True,
+        reliability_floor: float = 0.1,
+        finished_only: bool = True,
+        services: Sequence[str] | None = None,
+        exclude_image_annotators: Sequence[int] | None = None,
         **kwargs: object,
     ) -> None:
         self.type_weights = dict(type_weights or {})
         self.class_map = {k: list(v) for k, v in (class_map or {}).items()}
         self.jitter_iou = jitter_iou
+        self.jitter_screen_px = jitter_screen_px
         self.conflict = conflict
         self.conflict_iou = conflict_iou
         self.dedupe_iou = dedupe_iou
         self.fn_per_job = fn_per_job
         self.include_unshown = include_unshown
+        self.use_reliability_weight = use_reliability_weight
+        self.reliability_floor = reliability_floor
+        self.finished_only = finished_only
+        self.services = None if services is None else tuple(services)
+        self.exclude_image_annotators = (
+            None if exclude_image_annotators is None else tuple(exclude_image_annotators)
+        )
         self.telemetry_stats: dict[str, int] = {}
         super().__init__(**kwargs)
 
@@ -88,11 +102,17 @@ class PrefDOTADataset(DOTADataset):
             classes=self.metainfo['classes'],
             class_map=self.class_map,
             jitter_iou=self.jitter_iou,
+            jitter_screen_px=self.jitter_screen_px,
             conflict=self.conflict,
             conflict_iou=self.conflict_iou,
             dedupe_iou=self.dedupe_iou,
             fn_per_job=self.fn_per_job,
             include_unshown=self.include_unshown,
+            use_reliability_weight=self.use_reliability_weight,
+            reliability_floor=self.reliability_floor,
+            finished_only=self.finished_only,
+            services=self.services,
+            exclude_image_annotators=self.exclude_image_annotators,
         )
         self.telemetry_stats = converted['metainfo']['stats']
         cls_map = {c: i for i, c in enumerate(self.metainfo['classes'])}

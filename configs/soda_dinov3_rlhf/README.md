@@ -74,17 +74,25 @@ in memory into one preference record per image:
 | Export rows | Becomes |
 |---|---|
 | approved boxes | final boxes, de-duplicated over detection jobs: the SFT target |
-| AI box with an approved partner, IoU >= `--jitter-iou` | accept: no pair |
-| AI box with an approved partner, IoU below it | **edit** pair (carries `zoom_edit` if logged) |
-| accepted geometry, AI class maps to one other class | **relabel** pair |
+| AI box with an approved partner below jitter (`W_2 * zoom_edit < jitter_screen_px`, or `IoU >= jitter_iou` without zoom) | accept: no pair (or **relabel** pair if unambiguous AI class differs) |
+| AI box with an approved partner above jitter | **edit** pair (carries `zoom_edit` if logged; also emits a **relabel** pair if unambiguous class changed) |
 | AI `fp` | **delete** pair, one per class the AI class covers |
 | approved `fn` that no job proposed | **add** pair |
 | AI `unresolved` | ignore box |
 
-Optional per-image viewport fields (`unviewed_mask`, `viewport_coverage`, or
-`unviewed_polygons`) are rasterized by `LoadUnviewedMask` into a binary spatial mask so
-`RandomFlip` and `PrefRandomRotate` transform arbitrary non-rectangular unviewed regions
-via nearest-neighbor interpolation identically to the image.
+Optional columns exported by `qgis_annotations` (`viewport_coverage`, `zoom_edit`,
+`annotator_reliability`, `model_classes`, `cell_finished`, `annotator_id`, `service`) are
+read automatically by `convert_telemetry`:
+
+- `viewport_coverage` (or `unviewed_mask` / `unviewed_polygons`) is rasterized by
+  `LoadUnviewedMask` into a binary spatial mask so `RandomFlip` and `PrefRandomRotate`
+  transform arbitrary non-rectangular unviewed regions via nearest-neighbor interpolation.
+- `zoom_edit` (`screen-px / image-px`) drives both screen-pixel $W_2$ jitter filtering
+  (`jitter_screen_px=2.0`) and zoom-aware R-NWD `C_pair`.
+- `annotator_reliability` scales pair weights (`use_reliability_weight=True`, floor `0.1`).
+- `model_classes` populates `reviewed_classes` for fixed-class detectors even when a class
+  has zero instances on an image.
+- `cell_finished=False` rows are skipped by default (`finished_only=True`).
 
 What `soda-a-ai-sets.parquet` (SAM 3.1, prompt `vehicle`, 6 tiles) contains: 195 final
 boxes, 181 accepts, 15 edits, 37 deleted boxes, 1 ignore box. Things to know before

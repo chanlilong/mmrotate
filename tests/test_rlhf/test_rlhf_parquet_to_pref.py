@@ -16,6 +16,7 @@ from mmrotate.rlhf.telemetry import (
     convert_telemetry,
     parquet_image_names,
     poly_iou,
+    poly_w2_distance,
 )
 
 _DIR = osp.join(osp.dirname(__file__), '..', '..', 'tools', 'rlhf')
@@ -322,3 +323,210 @@ def test_proxy_generator(tmp_path: Path) -> None:
     assert rec['file_name'] == 'a__800__0___0.jpg' and len(rec['final_instances']) == 9
     assert {p['type'] for p in rec['pairs']} == {'edit', 'add', 'relabel', 'delete'}
     assert len(rec['ignore_instances']) == 1
+
+
+def test_poly_w2_distance_invariance_and_matches_torch() -> None:
+    torch = pytest.importorskip('torch')
+    from mmrotate.rlhf.likelihood import rotated_w2_distance
+
+    # Identical rectangle shifted cyclically by 1 corner (pi/2 edge swap) -> exact 0
+    a = [10.0, 20.0, 40.0, 20.0, 40.0, 32.0, 10.0, 32.0]
+    a_swapped = [40.0, 20.0, 40.0, 32.0, 10.0, 32.0, 10.0, 20.0]
+    assert poly_w2_distance(a, a_swapped) == pytest.approx(0.0, abs=1e-9)
+
+    # Compare against torch float64 rotated_w2_distance across rotated boxes
+    def rbox_to_quad(cx: float, cy: float, w: float, h: float, th: float) -> list[float]:
+        c, s = math.cos(th), math.sin(th)
+        dx1, dy1 = 0.5 * w * c, 0.5 * w * s
+        dx2, dy2 = -0.5 * h * s, 0.5 * h * c
+        return [
+            cx - dx1 - dx2,
+            cy - dy1 - dy2,
+            cx + dx1 - dx2,
+            cy + dy1 - dy2,
+            cx + dx1 + dx2,
+            cy + dy1 + dy2,
+            cx - dx1 + dx2,
+            cy - dy1 + dy2,
+        ]
+
+    b1 = (100.0, 80.0, 30.0, 10.0, 0.35)
+    b2 = (104.5, 78.0, 34.0, 11.0, 0.72)
+    q1, q2 = rbox_to_quad(*b1), rbox_to_quad(*b2)
+    t_w2 = rotated_w2_distance(
+        torch.tensor(b1, dtype=torch.float64),
+        torch.tensor(b2, dtype=torch.float64),
+        s=0.25,
+        eps=0.0,
+    ).item()
+    assert poly_w2_distance(q1, q2) == pytest.approx(t_w2, rel=1e-6, abs=1e-6)
+
+
+def test_screen_pixel_jitter_filtering() -> None:
+    # 1. Tiny 10x6 box bumped 3 image px at 0.5x zoom -> 1.5 screen px (< 2.0) -> accept!
+    #    (Even though IoU is well below 0.95.)
+    rows_low_zoom = [
+        _row(
+            'ai',
+            'tp_corrected',
+            1,
+            partner_id=1.0,
+            iou=0.55,
+            zoom_edit=0.5,
+            **_box(10, 10, 10, 6),
+        ),
+        _row('approved', 'tp_corrected', 1, partner_id=1.0, iou=0.55, **_box(13, 10, 10, 6)),
+    ]
+    res_low = convert_telemetry(rows_low_zoom, class_map=CLASS_MAP, jitter_screen_px=2.0)
+    assert _types(res_low) == Counter()
+    assert res_low['metainfo']['stats']['accept_screen_jitter'] == 1
+
+    # 2. Large 200x100 box shifted 1.5 image px at 4.0x zoom -> 6.0 screen px (>= 2.0) -> edit!
+    #    (Even though IoU is 0.985 >= 0.95.)
+    rows_hi_zoom = [
+        _row(
+            'ai',
+            'tp_corrected',
+            2,
+            partner_id=2.0,
+            iou=0.985,
+            zoom_edit=4.0,
+            **_box(10, 10, 200, 100),
+        ),
+        _row(
+            'approved',
+            'tp_corrected',
+            2,
+            partner_id=2.0,
+            iou=0.985,
+            **_box(11.5, 10, 200, 100),
+        ),
+    ]
+    res_hi = convert_telemetry(rows_hi_zoom, class_map=CLASS_MAP, jitter_screen_px=2.0)
+    assert _types(res_hi) == Counter(edit=1)
+    # Disabling screen-pixel jitter falls back to IoU >= 0.95 -> accept
+    res_iou = convert_telemetry(rows_hi_zoom, class_map=CLASS_MAP, jitter_screen_px=None)
+    assert _types(res_iou) == Counter()
+
+
+def test_combined_edit_and_relabel_emits_both_pairs() -> None:
+    rows = [
+        _row(
+            'ai',
+            'tp_corrected',
+            1,
+            partner_id=1.0,
+            iou=0.5,
+            class_name='large-vehicle',
+            zoom_edit=2.0,
+            **_box(10.0, 50.0),
+        ),
+        _row(
+            'approved',
+            'tp_corrected',
+            1,
+            partner_id=1.0,
+            iou=0.5,
+            class_name='small-vehicle/car',
+            **_box(20.0, 50.0),
+        ),
+    ]
+    result = convert_telemetry(rows, class_map=CLASS_MAP)
+    assert _types(result) == Counter(edit=1, relabel=1)
+    pairs = result['data_list'][0]['pairs']
+    edit = next(p for p in pairs if p['type'] == 'edit')
+    relabel = next(p for p in pairs if p['type'] == 'relabel')
+    assert edit['chosen'] == relabel['chosen'] == '1'
+    assert relabel['chosen_label'] == 'small-vehicle'
+    assert relabel['rejected']['label'] == 'large-vehicle'
+    assert relabel['rejected']['poly'] == result['data_list'][0]['final_instances'][0]['poly']
+
+
+def test_reliability_weights_model_classes_and_filters() -> None:
+    rows = [
+        _row(
+            'ai',
+            'tp_corrected',
+            1,
+            partner_id=1.0,
+            iou=0.5,
+            service='rtmdet',
+            cell_finished=True,
+            annotator_id=10,
+            annotator_reliability=0.8,
+            model_classes='["ship", "airplane", "small-vehicle"]',
+            zoom_edit=2.0,
+            **_box(10.0, 50.0),
+        ),
+        _row(
+            'approved',
+            'tp_corrected',
+            1,
+            partner_id=1.0,
+            iou=0.5,
+            service='rtmdet',
+            cell_finished=True,
+            annotator_id=10,
+            annotator_reliability=0.8,
+            model_classes='["ship", "airplane", "small-vehicle"]',
+            **_box(20.0, 50.0),
+        ),
+        _row(
+            'ai',
+            'fp',
+            2,
+            status='deleted',
+            service='rtmdet',
+            cell_finished=True,
+            annotator_id=10,
+            annotator_reliability=0.02,  # clamped to reliability_floor=0.1
+            zoom_edit=1.5,
+            **_box(200.0, 50.0),
+        ),
+        # Unfinished cell row -> skipped when finished_only=True
+        _row(
+            'ai',
+            'fp',
+            3,
+            status='deleted',
+            service='rtmdet',
+            cell_finished=False,
+            **_box(300.0, 50.0),
+        ),
+        # Different service on another image
+        _row(
+            'approved',
+            'fn',
+            4,
+            image_path='/data/images/other.jpg',
+            service='sam3',
+            cell_finished=True,
+            annotator_id=20,
+            annotator_reliability=0.9,
+        ),
+    ]
+    res = convert_telemetry(rows, class_map=CLASS_MAP, services=['rtmdet'])
+    assert len(res['data_list']) == 1
+    (rec,) = res['data_list']
+    # model_classes includes airplane & ship even though 0 boxes of them appeared on the image
+    assert set(rec['reviewed_classes']) >= {'airplane', 'ship', 'small-vehicle', 'large-vehicle'}
+    assert res['metainfo']['stats']['skipped_unfinished_cell'] == 1
+    assert res['metainfo']['stats']['skipped_service'] == 1
+    edit = next(p for p in rec['pairs'] if p['type'] == 'edit')
+    assert edit['weight'] == pytest.approx(0.8)
+    deletes = [p for p in rec['pairs'] if p['type'] == 'delete']
+    # base weight 0.5 * reliability_floor 0.1 = 0.05; preserves zoom_edit=1.5
+    assert all(
+        p['weight'] == pytest.approx(0.05) and p['zoom_edit'] == pytest.approx(1.5) for p in deletes
+    )
+
+    # Disabling reliability weights restores unit/split weights
+    res_unw = convert_telemetry(
+        rows, class_map=CLASS_MAP, services=['rtmdet'], use_reliability_weight=False
+    )
+    assert next(p for p in res_unw['data_list'][0]['pairs'] if p['type'] == 'edit')['weight'] == 1.0
+
+    # exclude_image_annotators drops whole images touched by held-out annotators
+    res_excl = convert_telemetry(rows, class_map=CLASS_MAP, exclude_image_annotators=[10])
+    assert [r['file_name'] for r in res_excl['data_list']] == ['other.jpg']
+    assert res_excl['metainfo']['stats']['images_excluded_annotator'] == 1
