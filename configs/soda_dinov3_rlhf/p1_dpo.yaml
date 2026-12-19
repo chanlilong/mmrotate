@@ -1,10 +1,19 @@
-# P1: B1 + box-level DPO over every pair type (edit, delete, add, relabel), against
-# the frozen reference.
+# P1: B1 + decoupled box-level R-NWD DPO (ablation swapping IPO+KTO for logistic DPO):
+# - Edits: localization-only zoom-aware R-NWD DPO (beta_loc: 2.0).
+# - Deletions & Additions: classification-only Paired-BG DPO (beta_cls: 0.3).
+# - Relabels: classification-only Exact Independent-Bernoulli DPO (beta_cls: 0.3).
 _base_: ./_base_/rlhf_common.yaml
 
 model:
   bbox_head:
     pref:
-      objective: dpo
-      beta: 0.3
-      loss_weight: 0.5
+      objective: decoupled
+      edit_loss_type: dpo
+      unpaired_loss_type: dpo
+      beta_loc: 2.0
+      beta_cls: 0.3
+      lambda_edit: 0.5
+      lambda_cls_pref: 0.5
+      assign_mode: rnwd
+      max_points: 8
+      loc: {type: rnwd, c0: 0.5, sigma_screen: 2.0}

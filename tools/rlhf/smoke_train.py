@@ -7,7 +7,7 @@ split stands in for it), batch size, AMP and validation. The loss code that runs
 arm's own. It checks that training runs, not that anything is learned::
 
     python tools/rlhf/smoke_train.py configs/soda_dinov3_rlhf/p1_dpo.yaml \
-        --data-root ~/datasets/soda-a/split_800 --pref data/rlhf/pref.json \
+        --data-root ~/datasets/soda-a/split_800 --pref soda-a-ai-sets.parquet \
         --load-from work_dirs/rlhf_smoke/b0_reference/iter_200.pth
 """
 
@@ -21,6 +21,7 @@ import os.path as osp
 from mmengine.config import Config
 from mmengine.runner import Runner
 
+from mmrotate.rlhf.telemetry import parquet_image_names
 from mmrotate.utils import register_all_modules
 
 
@@ -31,7 +32,7 @@ def parse_args() -> argparse.Namespace:
         '--data-root', required=True, help='folder holding <split>/{images,annfiles}'
     )
     parser.add_argument('--split', default='val', help='local split standing in for train')
-    parser.add_argument('--pref', default='data/rlhf/pref.json', help='preference JSON')
+    parser.add_argument('--pref', default='soda-a-ai-sets.parquet', help='telemetry .parquet file')
     parser.add_argument('--load-from', help='SFT checkpoint: student init and reference')
     parser.add_argument('--iters', type=int, default=20)
     parser.add_argument('--batch-size', type=int, default=2)
@@ -50,10 +51,7 @@ def localise(cfg: Config, args: argparse.Namespace) -> Config:
     cfg.model.backbone.checkpoint = None  # random init
     loader = cfg.train_dataloader
     if cfg.model.type == 'PrefRTMDet':
-        with open(args.pref) as f:
-            scenes = sorted(
-                {r['file_name'].split('__')[0] + '__' for r in json.load(f)['data_list']}
-            )
+        scenes = sorted({name.split('__')[0] + '__' for name in parquet_image_names(args.pref)})
         sft, pref = loader.dataset.datasets
         # The feedback tiles must not double as "original" training images.
         sft.update(type='HoldoutDOTADataset', exclude_img_prefixes=scenes, **split)
@@ -113,8 +111,8 @@ def main() -> None:
     if bad:
         raise SystemExit(f'non-finite values: {bad}')
     objective = cfg.model.bbox_head.get('pref', {}).get('objective', 'none')
-    if objective != 'none' and 'loss_pref' not in report:
-        raise SystemExit(f'objective {objective!r} logged no loss_pref')
+    if objective != 'none' and not any(k.startswith('loss_pref') for k in report):
+        raise SystemExit(f'objective {objective!r} logged no loss_pref*')
 
 
 if __name__ == '__main__':

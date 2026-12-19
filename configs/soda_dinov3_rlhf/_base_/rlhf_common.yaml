@@ -15,7 +15,8 @@ load_from: &sft work_dirs/b0_reference/epoch_6.pth
 model:
   type: PrefRTMDet
   ref_ckpt: *sft
-  # BatchNorm statistics stay those of the SFT model.
+  # Keep all _BatchNorm layers (backbone, neck, SepBN head) in eval mode so short
+  # fine-tunes do not drift running statistics; paired with EMA update_buffers: false.
   freeze_bn: true
   bbox_head:
     type: PrefRotatedRTMDetSepBNHead
@@ -30,8 +31,9 @@ metainfo: &meta
             [255, 128, 0], [255, 0, 255], [0, 255, 255], [255, 193, 193]]
 
 # Every batch is half original training images (plain SFT, against forgetting) and
-# half feedback images. No transform may drop boxes: the two sides of a pair ride
-# through the pipeline together.
+# half feedback images. LoadUnviewedMask rasterizes optional viewport/unviewed masks
+# so RandomFlip transforms them identically to the image. Use PrefRandomRotate if
+# rotation augmentation is enabled so out-of-bounds filtering keeps pairs synchronized.
 train_dataloader:
   _delete_: true
   batch_size: 8
@@ -61,13 +63,16 @@ train_dataloader:
           - {type: mmdet.PackDetInputs}
       - type: PrefDOTADataset
         metainfo: *meta
-        # tools/rlhf/parquet_to_pref.py output; the feedback tiles are val patches.
-        ann_file: data/rlhf/pref.json
+        # Raw annotation-tool telemetry export; converted to preference pairs in memory.
+        # The feedback tiles are val patches.
+        ann_file: soda-a-ai-sets.parquet
         data_prefix: {img_path: /mnt/4TB/Datasets/soda-a/split_800/val/images/}
+        class_map: {vehicle: [small-vehicle, large-vehicle]}
         # Per pair type multipliers; deletions usually outnumber everything else.
         type_weights: {edit: 1.0, delete: 1.0, add: 1.0, relabel: 1.0}
         pipeline:
           - {type: mmdet.LoadImageFromFile, backend_args: null}
+          - {type: LoadUnviewedMask, min_dwell_s: 0.5, min_zoom: 0.0}
           - {type: mmdet.LoadAnnotations, with_bbox: true, box_type: qbox}
           - {type: ConvertBoxType, box_type_mapping: {gt_bboxes: rbox}}
           - {type: mmdet.RandomFlip, prob: 0.75, direction: [horizontal, vertical, diagonal]}
@@ -102,6 +107,14 @@ optim_wrapper:
 default_hooks:
   logger: {type: LoggerHook, interval: 20}
   checkpoint: {type: CheckpointHook, by_epoch: false, interval: 500, max_keep_ckpts: 1, save_last: true}
+
+# Anchor EMA buffers too (base SFT sets update_buffers: true, which drifts BN stats).
+custom_hooks:
+  - type: EMAHook
+    ema_type: mmdet.ExpMomentumEMA
+    momentum: 0.0002
+    update_buffers: false
+    priority: 49
 
 log_processor:
   type: LogProcessor

@@ -1,10 +1,14 @@
-# P2: P1 with the IPO loss: the margin is regressed to 1 / (2 beta) instead of
-# pushed without bound, which limits overshoot on near-identical pairs.
+# P2: B1 + box-level R-NWD IPO with an explicit target margin (ipo_margin: 0.5)
+# decoupled from DPO beta, preventing small-beta margin explosion and overshoot.
 _base_: ./_base_/rlhf_common.yaml
 
 model:
   bbox_head:
     pref:
       objective: ipo
-      beta: 0.3
+      ipo_margin: 0.5
       loss_weight: 0.5
+      assign_mode: rnwd
+      max_points: 8
+      decoupled: true
+      loc: {type: rnwd, c0: 0.5, sigma_screen: 2.0}

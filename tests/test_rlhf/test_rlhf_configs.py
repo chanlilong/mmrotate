@@ -3,7 +3,6 @@
 
 import argparse
 import importlib.util
-import json
 import os.path as osp
 from pathlib import Path
 from types import ModuleType
@@ -19,9 +18,11 @@ SUB = 'soda_dinov3_rlhf'
 ARMS = {
     'b1_sft': ('none', False),
     'b2_hardneg': ('none', False),
+    'b3_hardneg_rnwd': ('none', False),
     'b3_hardneg_distill': ('none', True),
     'b4_rank': ('rank', False),
-    'p1_dpo': ('dpo', True),
+    'p0_decoupled_rnwd': ('decoupled', True),
+    'p1_dpo': ('decoupled', True),
     'p2_ipo': ('ipo', True),
     'p3_kto': ('kto', True),
     'p4_set_dpo': ('set_dpo', True),
@@ -56,15 +57,18 @@ def test_arm_config(arm: str) -> None:
     sft = real_config('soda_dinov3/convnext-t-dinov3_rtmdet-p2-6e-soda.yaml')
     objective, needs_ref = ARMS[arm]
     assert cfg.model.type == 'PrefRTMDet' and cfg.model.freeze_bn is True
-    assert cfg.model.ref_ckpt == cfg.load_from  # student and reference start from one file
+    assert cfg.model.ref_ckpt == cfg.load_from
     head = cfg.model.bbox_head
     assert head.type == 'PrefRotatedRTMDetSepBNHead' and head.pref.objective == objective
-    # nothing but the head type and its pref block differs from the SFT model
     ours, theirs = dict(head), dict(sft.model.bbox_head)
     ours.pop('pref'), ours.pop('type'), theirs.pop('type')
     assert ours == theirs
     for key in ('backbone', 'neck', 'train_cfg', 'test_cfg', 'data_preprocessor'):
         assert cfg.model[key] == sft.model[key], key
+
+    # Bug 11 fix: EMAHook must not update BN buffers while freeze_bn=True
+    ema_hooks = [h for h in cfg.custom_hooks if h.type == 'EMAHook']
+    assert len(ema_hooks) == 1 and ema_hooks[0].update_buffers is False
 
     # half original data, half feedback data, in every batch
     loader = cfg.train_dataloader
@@ -72,11 +76,15 @@ def test_arm_config(arm: str) -> None:
     assert loader.sampler.batch_size == loader.batch_size and loader.sampler.source_ratio == [1, 1]
     plain, pref = loader.dataset.datasets
     assert plain.type == 'DOTADataset' and pref.type == 'PrefDOTADataset'
+    assert pref.ann_file.endswith('.parquet')
+    assert pref.class_map == {'vehicle': ['small-vehicle', 'large-vehicle']}
     assert plain.metainfo == pref.metainfo
     assert tuple(plain.metainfo.classes) == tuple(sft.train_dataloader.dataset.metainfo.classes)
     assert plain.pipeline == sft.train_dataloader.dataset.pipeline
     assert pref.pipeline[-1].type == 'PackPrefDetInputs'
-    assert [t.type for t in pref.pipeline[:-1]] == [t.type for t in plain.pipeline[:-1]]
+    assert any(t.type == 'LoadUnviewedMask' for t in pref.pipeline)
+    pref_non_mask = [t.type for t in pref.pipeline[:-1] if t.type != 'LoadUnviewedMask']
+    assert pref_non_mask == [t.type for t in plain.pipeline[:-1]]
     assert cfg.val_dataloader.dataset.type == 'HoldoutDOTADataset'
 
     # a short fp32 fine-tune at a tenth of the SFT learning rate
@@ -91,16 +99,32 @@ def test_arm_config(arm: str) -> None:
     cfg.model.ref_ckpt = None
     model = MODELS.build(cfg.model)
     assert model.bbox_head.needs_reference is needs_ref
-    if arm in ('b2_hardneg', 'b3_hardneg_distill'):
+    if arm in ('b2_hardneg', 'b3_hardneg_rnwd', 'b3_hardneg_distill'):
         assert model.bbox_head.pref['hard_negative_weight'] > 1
     else:
         assert model.bbox_head.pref['hard_negative_weight'] == 1
+    if arm == 'b3_hardneg_rnwd':
+        assert model.bbox_head.pref['rnwd_sft_weight'] == pytest.approx(0.5)
+    if arm == 'p0_decoupled_rnwd':
+        assert model.bbox_head.pref['edit_loss_type'] == 'ipo'
+        assert model.bbox_head.pref['unpaired_loss_type'] == 'kto'
+        assert model.bbox_head.pref['ipo_margin'] == pytest.approx(0.5)
+        assert model.bbox_head.pref['loc']['type'] == 'rnwd'
+    if arm == 'p1_dpo':
+        assert model.bbox_head.pref['edit_loss_type'] == 'dpo'
+        assert model.bbox_head.pref['unpaired_loss_type'] == 'dpo'
+    if arm == 'p2_ipo':
+        assert model.bbox_head.pref['ipo_margin'] == pytest.approx(0.5)
+    if arm == 'p3_kto':
+        assert model.bbox_head.pref['kto']['z0'] == 'exact_kl'
 
 
-@pytest.mark.parametrize('arm', ['b0_reference', 'p1_dpo'])
+@pytest.mark.parametrize('arm', ['b0_reference', 'p0_decoupled_rnwd', 'p1_dpo'])
 def test_smoke_overrides(arm: str, tmp_path: Path) -> None:
-    pref = tmp_path / 'pref.json'
-    pref.write_text(json.dumps(dict(data_list=[dict(file_name='00012__800__0___0.jpg')])))
+    pa = pytest.importorskip('pyarrow')
+    pq = pytest.importorskip('pyarrow.parquet')
+    pref = tmp_path / 'telemetry.parquet'
+    pq.write_table(pa.Table.from_pylist([dict(image_path='/tiles/00012__800__0___0.jpg')]), pref)
     args = argparse.Namespace(
         config=f'configs/{SUB}/{arm}.yaml',
         data_root=str(tmp_path),
