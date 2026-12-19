@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Tests for the preference dataset, unviewed masks, safe rotation, and pack transform (CPU)."""
+"""Tests for the parquet preference dataset, unviewed masks, safe rotation, and pack transform."""
 
 import json
 from pathlib import Path
@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import torch
 from mmdet.datasets.transforms import PackDetInputs
+from mmengine.dataset import Compose
 
 from mmrotate.registry import DATASETS
 from mmrotate.rlhf import LoadUnviewedMask, PackPrefDetInputs, PrefRotate
@@ -23,10 +24,12 @@ from mmrotate.rlhf.schema import (
     ROLE_IGNORE,
     ROLE_REJECTED,
 )
+from mmrotate.rlhf.telemetry import POLY_KEYS, build_pref_instances, convert_telemetry
 from mmrotate.structures.bbox import RotatedBoxes
 from mmrotate.utils import register_all_modules
 
 CLASSES = ('airplane', 'helicopter', 'small-vehicle', 'large-vehicle')
+CLASS_MAP = {'vehicle': ['small-vehicle', 'large-vehicle']}
 SIZE = 64
 
 
@@ -35,55 +38,134 @@ def _poly(cx: float, cy: float, w: float = 16.0, h: float = 8.0) -> list[float]:
     return [x0, y0, x1, y0, x1, y1, x0, y1]
 
 
-def _write(tmp_path: Path, with_viewport: bool = False) -> Path:
-    a, b = _poly(20, 20), _poly(44, 40)
-    record: dict[str, object] = dict(
-        file_name='tile.jpg',
-        reviewed_classes=['small-vehicle', 'large-vehicle'],
-        final_instances=[
-            dict(id='a', poly=a, label='small-vehicle'),
-            dict(id='b', poly=b, label='large-vehicle'),
-        ],
-        ignore_instances=[dict(poly=_poly(12, 52))],
-        pairs=[
-            dict(
-                type='edit',
-                weight=1.0,
-                zoom_edit=2.5,
-                chosen='a',
-                chosen_label='small-vehicle',
-                rejected=dict(poly=_poly(23, 21), label='small-vehicle'),
-            ),
-            *[
-                dict(
-                    type='delete',
-                    weight=0.5,
-                    chosen=None,
-                    rejected=dict(poly=_poly(50, 12), label=c),
-                )
-                for c in ('small-vehicle', 'large-vehicle')
-            ],
-            dict(type='add', weight=1.0, chosen='b', chosen_label='large-vehicle', rejected=None),
-            dict(
-                type='relabel',
-                weight=1.0,
-                chosen='b',
-                chosen_label='large-vehicle',
-                rejected=dict(poly=b, label='small-vehicle'),
-            ),
-        ],
+def _row(
+    set_: str,
+    rlhf_label: str,
+    ann_id: int,
+    class_name: str,
+    poly: list[float],
+    partner_id: float | None = None,
+    iou: float | None = None,
+    score: float | None = 0.7,
+    zoom_edit: float | None = None,
+    status: str = 'done',
+    viewport_coverage: str | None = None,
+) -> dict[str, object]:
+    row: dict[str, object] = dict(
+        set=set_,
+        rlhf_label=rlhf_label,
+        det_job=1,
+        annotation_id=ann_id,
+        image_path='/data/images/tile.jpg',
+        class_name=class_name,
+        partner_id=partner_id,
+        iou=iou,
+        score=score,
+        shown=True,
+        status=status,
+        zoom_edit=zoom_edit,
     )
+    if viewport_coverage is not None:
+        row['viewport_coverage'] = viewport_coverage
+    row.update(dict(zip(POLY_KEYS, poly, strict=True)))
+    return row
+
+
+def _sample_rows(with_viewport: bool = False) -> list[dict[str, object]]:
+    a, b, c = _poly(20, 20), _poly(44, 40), _poly(28, 50)
+    viewport_json: str | None = None
     if with_viewport:
         # Left half viewed (x in [0, 32]), right half unviewed (x in [33, 63])
-        record['viewport_coverage'] = [
-            dict(poly=[[0, 0], [32, 0], [32, 64], [0, 64]], max_zoom=2.0, dwell_s=5.0),
-            # Too brief dwell -> stays unviewed
-            dict(poly=[[32, 0], [64, 0], [64, 32], [32, 32]], max_zoom=2.0, dwell_s=0.1),
-        ]
+        viewport_json = json.dumps(
+            [
+                dict(poly=[[0, 0], [32, 0], [32, 64], [0, 64]], max_zoom=2.0, dwell_s=5.0),
+                # Too brief dwell -> stays unviewed
+                dict(poly=[[32, 0], [64, 0], [64, 32], [32, 32]], max_zoom=2.0, dwell_s=0.1),
+            ]
+        )
+
+    return [
+        # 1: edit pair (approved small-vehicle/car, AI shifted box, zoom_edit=2.5)
+        _row(
+            'approved',
+            'tp_corrected',
+            1,
+            'small-vehicle/car',
+            a,
+            partner_id=1.0,
+            viewport_coverage=viewport_json,
+        ),
+        _row(
+            'ai',
+            'tp_corrected',
+            1,
+            'vehicle',
+            _poly(23, 21),
+            partner_id=1.0,
+            zoom_edit=2.5,
+            viewport_coverage=viewport_json,
+        ),
+        # 2: relabel pair (same geometry, AI called it small-vehicle, human approved large-vehicle)
+        _row(
+            'approved',
+            'tp_corrected',
+            2,
+            'large-vehicle',
+            b,
+            partner_id=2.0,
+            iou=1.0,
+            viewport_coverage=viewport_json,
+        ),
+        _row(
+            'ai',
+            'tp_corrected',
+            2,
+            'small-vehicle',
+            b,
+            partner_id=2.0,
+            iou=1.0,
+            viewport_coverage=viewport_json,
+        ),
+        # 3: add pair (human-drawn fn not proposed by any AI job)
+        _row(
+            'approved',
+            'fn',
+            3,
+            'large-vehicle',
+            c,
+            viewport_coverage=viewport_json,
+        ),
+        # 4: ignore box (unresolved AI proposal)
+        _row(
+            'ai',
+            'unresolved',
+            4,
+            'vehicle',
+            _poly(12, 52),
+            status='pending',
+            viewport_coverage=viewport_json,
+        ),
+        # 5: deleted AI box spanning 2 dataset classes -> 2 delete pairs sharing weight 0.5
+        _row(
+            'ai',
+            'fp',
+            5,
+            'vehicle',
+            _poly(50, 12),
+            status='deleted',
+            viewport_coverage=viewport_json,
+        ),
+    ]
+
+
+def _write_parquet(tmp_path: Path, with_viewport: bool = False) -> Path:
+    pa = pytest.importorskip('pyarrow')
+    pq = pytest.importorskip('pyarrow.parquet')
+    rows = _sample_rows(with_viewport=with_viewport)
     (tmp_path / 'images').mkdir(exist_ok=True)
     mmcv.imwrite(np.zeros((SIZE, SIZE, 3), dtype=np.uint8), str(tmp_path / 'images' / 'tile.jpg'))
-    path = tmp_path / 'pref.json'
-    path.write_text(json.dumps(dict(metainfo={}, data_list=[record])))
+    path = tmp_path / 'telemetry.parquet'
+    pq.write_table(pa.Table.from_pylist(rows), path)
     return path
 
 
@@ -102,9 +184,10 @@ def _dataset(
     return DATASETS.build(
         dict(
             type='PrefDOTADataset',
-            ann_file=str(_write(tmp_path, with_viewport=with_viewport)),
+            ann_file=str(_write_parquet(tmp_path, with_viewport=with_viewport)),
             data_prefix=dict(img_path=str(tmp_path / 'images')),
             metainfo=dict(classes=CLASSES),
+            class_map=CLASS_MAP,
             pipeline=pipeline,
             **kwargs,
         )
@@ -112,32 +195,99 @@ def _dataset(
 
 
 def test_dataset_records(tmp_path: Path) -> None:
-    info = _dataset(tmp_path).get_data_info(0)
+    ds = _dataset(tmp_path)
+    info = ds.get_data_info(0)
     assert info['img_path'].endswith('images/tile.jpg') and info['img_id'] == 'tile'
+    assert ds.telemetry_stats['images'] == 1
+    assert ds.telemetry_stats['edit'] == 1 and ds.telemetry_stats['relabel'] == 1
+    assert ds.telemetry_stats['delete'] == 2 and ds.telemetry_stats['add'] == 1
+
     pref = info['pref']
-    assert pref['role'] == [ROLE_FINAL] * 2 + [ROLE_IGNORE] + [ROLE_REJECTED] * 3
-    assert [i['ignore_flag'] for i in info['instances']] == [0, 0, 1, 1, 1, 1]
+    assert pref['role'] == [ROLE_FINAL] * 3 + [ROLE_IGNORE] + [ROLE_REJECTED] * 3
+    assert [i['ignore_flag'] for i in info['instances']] == [0, 0, 0, 1, 1, 1, 1]
     assert pref['reviewed_classes'] == [2, 3]
     pairs = pref['pairs']
     assert [p['type'] for p in pairs] == [
         PAIR_EDIT,
+        PAIR_RELABEL,
         PAIR_DELETE,
         PAIR_DELETE,
         PAIR_ADD,
-        PAIR_RELABEL,
     ]
-    assert [p['chosen'] for p in pairs] == [0, -1, -1, 1, 1]
-    assert [p['rejected'] for p in pairs] == [3, 4, 4, -1, 5]
-    assert [p['rejected_label'] for p in pairs] == [2, 2, 3, -1, 2]
+    assert [p['chosen'] for p in pairs] == [0, 1, -1, -1, 2]
+    assert [p['rejected'] for p in pairs] == [4, 5, 6, 6, -1]
+    assert [p['rejected_label'] for p in pairs] == [2, 2, 2, 3, -1]
     assert pairs[0]['zoom_edit'] == pytest.approx(2.5)
-    assert pairs[1]['zoom_edit'] == 0.0
+    assert pairs[2]['zoom_edit'] == 0.0
+
+
+def test_build_pref_instances_pipeline_in_memory(tmp_path: Path) -> None:
+    """Custom dataloaders can call convert_telemetry + build_pref_instances directly."""
+    register_all_modules()
+    (tmp_path / 'images').mkdir(exist_ok=True)
+    img_path = tmp_path / 'images' / 'tile.jpg'
+    mmcv.imwrite(np.zeros((SIZE, SIZE, 3), dtype=np.uint8), str(img_path))
+
+    converted = convert_telemetry(
+        _sample_rows(with_viewport=True), classes=CLASSES, class_map=CLASS_MAP
+    )
+    (rec,) = converted['data_list']
+    cls_map = {c: i for i, c in enumerate(CLASSES)}
+    instances, pref = build_pref_instances(rec, cls_map=cls_map)
+
+    pipeline = Compose(
+        [
+            dict(type='mmdet.LoadImageFromFile'),
+            dict(type='LoadUnviewedMask', min_dwell_s=0.5),
+            dict(type='mmdet.LoadAnnotations', with_bbox=True, box_type='qbox'),
+            dict(type='ConvertBoxType', box_type_mapping=dict(gt_bboxes='rbox')),
+            dict(type='mmdet.RandomFlip', prob=1.0, direction='horizontal'),
+            dict(type='PackPrefDetInputs'),
+        ]
+    )
+    sample = pipeline(
+        dict(
+            img_id='tile',
+            file_name='tile.jpg',
+            img_path=str(img_path),
+            instances=instances,
+            pref=pref,
+        )
+    )['data_samples']
+    assert len(sample.gt_instances) == 3
+    assert sample.pref_instances.types.tolist() == [
+        PAIR_EDIT,
+        PAIR_RELABEL,
+        PAIR_DELETE,
+        PAIR_DELETE,
+        PAIR_ADD,
+    ]
+    assert sample.pref_instances.zoom_edit[0].item() == pytest.approx(2.5)
+    assert sample.unviewed_mask.data[0, 10, 10].item() == 1
+    assert sample.unviewed_mask.data[0, 10, 50].item() == 0
+
+
+def test_dataset_rejects_non_parquet(tmp_path: Path) -> None:
+    register_all_modules()
+    bad = tmp_path / 'pref.json'
+    bad.write_text('{}')
+    with pytest.raises(ValueError, match=r'only loads \.parquet'):
+        DATASETS.build(
+            dict(
+                type='PrefDOTADataset',
+                ann_file=str(bad),
+                data_prefix=dict(img_path=str(tmp_path)),
+                metainfo=dict(classes=CLASSES),
+                pipeline=[],
+            )
+        )
 
 
 def test_type_weights(tmp_path: Path) -> None:
     pairs = _dataset(tmp_path, type_weights=dict(delete=0.0, edit=2.0)).get_data_info(0)['pref'][
         'pairs'
     ]
-    assert [p['type'] for p in pairs] == [PAIR_EDIT, PAIR_ADD, PAIR_RELABEL]
+    assert [p['type'] for p in pairs] == [PAIR_EDIT, PAIR_RELABEL, PAIR_ADD]
     assert pairs[0]['weight'] == 2.0
 
 
@@ -149,23 +299,27 @@ def test_pack_splits_boxes_and_keeps_pairs_together(tmp_path: Path, flip: float)
         return SIZE - cx if flip else cx
 
     gt = sample.gt_instances
-    assert torch.allclose(gt.bboxes.tensor[:, 0], torch.tensor([x(20.0), x(44.0)]), atol=1e-3)
-    assert gt.labels.tolist() == [2, 3]
+    assert torch.allclose(
+        gt.bboxes.tensor[:, 0], torch.tensor([x(20.0), x(44.0), x(28.0)]), atol=1e-3
+    )
+    assert gt.labels.tolist() == [2, 3, 3]
     ignored = sample.ignored_instances
     assert ignored.kinds.tolist() == [KIND_IGNORE, KIND_DELETED]
     assert torch.allclose(ignored.bboxes.tensor[:, 0], torch.tensor([x(12.0), x(50.0)]), atol=1e-3)
 
     table = sample.pref_instances
     assert len(table) == 5
-    assert table.chosen_inds.tolist() == [0, -1, -1, 1, 1]
-    assert table.weights.tolist() == [1.0, 0.5, 0.5, 1.0, 1.0]
+    assert table.types.tolist() == [PAIR_EDIT, PAIR_RELABEL, PAIR_DELETE, PAIR_DELETE, PAIR_ADD]
+    assert table.chosen_inds.tolist() == [0, 1, -1, -1, 2]
+    assert table.weights.tolist() == [1.0, 1.0, 0.5, 0.5, 1.0]
     assert table.zoom_edit.tolist() == [2.5, 0.0, 0.0, 0.0, 0.0]
-    assert table.chosen_labels.tolist() == [2, -1, -1, 3, 3]
+    assert table.chosen_labels.tolist() == [2, 3, -1, -1, 3]
     assert torch.equal(table.chosen_bboxes[0], gt.bboxes.tensor[0])
-    assert torch.equal(table.chosen_bboxes[3], gt.bboxes.tensor[1])
-    assert table.chosen_bboxes[1].abs().sum() == 0 and table.rejected_bboxes[3].abs().sum() == 0
+    assert torch.equal(table.chosen_bboxes[1], gt.bboxes.tensor[1])
+    assert torch.equal(table.chosen_bboxes[4], gt.bboxes.tensor[2])
+    assert table.chosen_bboxes[2].abs().sum() == 0 and table.rejected_bboxes[4].abs().sum() == 0
     assert table.rejected_bboxes[0, 0].item() == pytest.approx(x(23.0), abs=1e-3)
-    assert torch.allclose(table.rejected_bboxes[4], gt.bboxes.tensor[1])
+    assert torch.allclose(table.rejected_bboxes[1], gt.bboxes.tensor[1])
     assert sample.reviewed_classes == (2, 3)
 
     # Spatial unviewed_mask follows horizontal flip identically to the image

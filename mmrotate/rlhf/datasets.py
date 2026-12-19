@@ -3,25 +3,28 @@
 
 from __future__ import annotations
 
-import json
 import os.path as osp
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from mmrotate.datasets import DOTADataset
 from mmrotate.registry import DATASETS
 
-from .schema import PAIR_TYPES, ROLE_FINAL, ROLE_IGNORE, ROLE_REJECTED
+from .telemetry import build_pref_instances, convert_telemetry
 
 
 @DATASETS.register_module()
 class PrefDOTADataset(DOTADataset):
-    """Annotator feedback as preference pairs, on DOTA-format image patches.
+    """Annotator feedback as preference pairs, loaded directly from ``.parquet`` in memory.
 
-    ``ann_file`` is the JSON ``tools/rlhf/parquet_to_pref.py`` writes. Every box of an
-    image (approved, rejected, undecided) becomes one entry of ``instances`` so geometric
-    transforms move the two sides of a pair together; ``data_info['pref']`` says what
-    each entry is and how they pair up, and ``PackPrefDetInputs`` splits them again after
-    the transforms::
+    ``ann_file`` is the raw annotation-tool ``ai_sets.parquet`` export (no intermediate
+    JSON file is needed). Rows are folded in memory by :func:`convert_telemetry` and
+    :func:`build_pref_instances`, which custom remote-sensing dataloaders can also call
+    directly on a ``.parquet`` path or ``pandas.DataFrame``.
+
+    Every box of an image (approved, rejected, undecided) becomes one entry of
+    ``instances`` so geometric transforms move the two sides of a pair together;
+    ``data_info['pref']`` says what each entry is and how they pair up, and
+    ``PackPrefDetInputs`` splits them again after the transforms::
 
         pref = dict(
             role=[...],                 # per instance: ROLE_FINAL / REJECTED / IGNORE
@@ -39,91 +42,77 @@ class PrefDOTADataset(DOTADataset):
     Args:
         type_weights: Multiplier per pair type name (``edit`` / ``delete`` / ``add`` /
             ``relabel``); 0 drops the type.
+        class_map: Mapping from telemetry class or prompt name to dataset classes,
+            e.g. ``{'vehicle': ['small-vehicle', 'large-vehicle']}``.
+        jitter_iou: Minimum IoU for a matched AI box to count as an accept rather than
+            an edit pair.
+        conflict: ``'ignore'`` drops a deletion overlapping an unresolved AI box;
+            ``'delete'`` keeps it.
+        conflict_iou: IoU threshold for unresolved-box conflict detection.
+        dedupe_iou: IoU threshold for merging duplicate false positives across jobs.
+        fn_per_job: Keep per-job ``fn`` flags as additions even if another job proposed
+            the box.
+        include_unshown: Include AI rows with ``shown == False``.
     """
 
-    def __init__(self, type_weights: dict[str, float] | None = None, **kwargs: object) -> None:
+    def __init__(
+        self,
+        type_weights: Mapping[str, float] | None = None,
+        class_map: Mapping[str, Sequence[str]] | None = None,
+        jitter_iou: float = 0.95,
+        conflict: str = 'ignore',
+        conflict_iou: float = 0.5,
+        dedupe_iou: float = 0.5,
+        fn_per_job: bool = False,
+        include_unshown: bool = False,
+        **kwargs: object,
+    ) -> None:
         self.type_weights = dict(type_weights or {})
+        self.class_map = {k: list(v) for k, v in (class_map or {}).items()}
+        self.jitter_iou = jitter_iou
+        self.conflict = conflict
+        self.conflict_iou = conflict_iou
+        self.dedupe_iou = dedupe_iou
+        self.fn_per_job = fn_per_job
+        self.include_unshown = include_unshown
+        self.telemetry_stats: dict[str, int] = {}
         super().__init__(**kwargs)
 
     def load_data_list(self) -> list[dict]:
-        with open(self.ann_file) as f:
-            records = json.load(f)['data_list']
+        if not str(self.ann_file).lower().endswith('.parquet'):
+            raise ValueError(
+                f'PrefDOTADataset only loads .parquet telemetry files, got {self.ann_file!r}'
+            )
+        converted = convert_telemetry(
+            self.ann_file,
+            classes=self.metainfo['classes'],
+            class_map=self.class_map,
+            jitter_iou=self.jitter_iou,
+            conflict=self.conflict,
+            conflict_iou=self.conflict_iou,
+            dedupe_iou=self.dedupe_iou,
+            fn_per_job=self.fn_per_job,
+            include_unshown=self.include_unshown,
+        )
+        self.telemetry_stats = converted['metainfo']['stats']
         cls_map = {c: i for i, c in enumerate(self.metainfo['classes'])}
         ann_dir = osp.dirname(self.ann_file)
         data_list = []
-        for rec in records:
-            instances: list[dict] = []
-            role: list[int] = []
-            final_index: dict[str, int] = {}
-            for inst in rec['final_instances']:
-                final_index[str(inst['id'])] = len(instances)
-                instances.append(
-                    dict(bbox=inst['poly'], bbox_label=cls_map[inst['label']], ignore_flag=0)
-                )
-                role.append(ROLE_FINAL)
-            for inst in rec.get('ignore_instances', []):
-                instances.append(dict(bbox=inst['poly'], bbox_label=0, ignore_flag=1))
-                role.append(ROLE_IGNORE)
-
-            pairs: list[dict] = []
-            rejected_index: dict[tuple[float, ...], int] = {}
-            for pair in rec.get('pairs', []):
-                weight = float(pair.get('weight', 1.0)) * self.type_weights.get(pair['type'], 1.0)
-                if weight <= 0:
-                    continue
-                chosen, rejected = -1, -1
-                chosen_label, rejected_label = -1, -1
-                if pair.get('chosen') is not None:
-                    chosen = final_index[str(pair['chosen'])]
-                    chosen_label = cls_map[pair['chosen_label']]
-                if pair.get('rejected') is not None:
-                    rej = pair['rejected']
-                    rejected_label = cls_map[rej['label']]
-                    # One instance per distinct rejected box (a deletion is one pair per class).
-                    key = tuple(rej['poly'])
-                    if key not in rejected_index:
-                        rejected_index[key] = len(instances)
-                        instances.append(
-                            dict(bbox=rej['poly'], bbox_label=rejected_label, ignore_flag=1)
-                        )
-                        role.append(ROLE_REJECTED)
-                    rejected = rejected_index[key]
-                zoom_raw = pair.get('zoom_edit')
-                zoom_edit = 0.0 if zoom_raw is None else float(zoom_raw)
-                pairs.append(
-                    dict(
-                        type=PAIR_TYPES[pair['type']],
-                        chosen=chosen,
-                        rejected=rejected,
-                        chosen_label=chosen_label,
-                        rejected_label=rejected_label,
-                        weight=weight,
-                        zoom_edit=zoom_edit,
-                    )
-                )
-
-            reviewed = rec.get('reviewed_classes')
+        for rec in converted['data_list']:
+            instances, pref = build_pref_instances(
+                rec,
+                cls_map=cls_map,
+                type_weights=self.type_weights,
+                ann_dir=ann_dir,
+            )
             file_name = rec['file_name']
-            mask_rel = rec.get('unviewed_mask')
-            mask_path = None
-            if mask_rel:
-                mask_path = mask_rel if osp.isabs(mask_rel) else osp.join(ann_dir, mask_rel)
             data_list.append(
                 dict(
                     img_id=osp.splitext(file_name)[0],
                     file_name=file_name,
                     img_path=osp.join(self.data_prefix['img_path'], file_name),
                     instances=instances,
-                    pref=dict(
-                        role=role,
-                        pairs=pairs,
-                        reviewed_classes=(
-                            None if reviewed is None else [cls_map[c] for c in reviewed]
-                        ),
-                        unviewed_mask_path=mask_path,
-                        viewport_coverage=rec.get('viewport_coverage'),
-                        unviewed_polygons=rec.get('unviewed_polygons'),
-                    ),
+                    pref=pref,
                 )
             )
         return data_list

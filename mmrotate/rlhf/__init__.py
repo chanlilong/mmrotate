@@ -25,6 +25,15 @@ from .likelihood import (
 )
 from .pref_detector import PrefRTMDet
 from .pref_head import PrefRotatedRTMDetSepBNHead
+from .telemetry import (
+    build_pref_instances,
+    convert_telemetry,
+    map_class,
+    parquet_image_names,
+    parse_class_map,
+    poly_iou,
+    read_parquet_rows,
+)
 from .transforms import LoadUnviewedMask, PackPrefDetInputs, PrefRandomRotate, PrefRotate
 
 __all__ = [
@@ -43,8 +52,15 @@ __all__ = [
     'assign_points',
     'assign_points_rnwd',
     'build_pair_batch',
+    'build_pref_instances',
+    'convert_telemetry',
     'loc_log_prob',
+    'map_class',
     'pair_log_probs',
+    'parquet_image_names',
+    'parse_class_map',
+    'poly_iou',
+    'read_parquet_rows',
     'rnwd_log_prob',
     'rnwd_similarity',
     'rotated_w2_distance',

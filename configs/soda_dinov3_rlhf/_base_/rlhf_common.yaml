@@ -63,9 +63,11 @@ train_dataloader:
           - {type: mmdet.PackDetInputs}
       - type: PrefDOTADataset
         metainfo: *meta
-        # tools/rlhf/parquet_to_pref.py output; the feedback tiles are val patches.
-        ann_file: data/rlhf/pref.json
+        # Raw annotation-tool telemetry export; converted to preference pairs in memory.
+        # The feedback tiles are val patches.
+        ann_file: soda-a-ai-sets.parquet
         data_prefix: {img_path: /mnt/4TB/Datasets/soda-a/split_800/val/images/}
+        class_map: {vehicle: [small-vehicle, large-vehicle]}
         # Per pair type multipliers; deletions usually outnumber everything else.
         type_weights: {edit: 1.0, delete: 1.0, add: 1.0, relabel: 1.0}
         pipeline:

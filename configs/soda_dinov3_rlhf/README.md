@@ -38,11 +38,9 @@ is not implemented yet.
 # B0: SFT, the deployed model
 python tools/train.py configs/soda_dinov3_rlhf/b0_reference.yaml
 
-# Telemetry -> preference records (needs only pyarrow)
-python tools/rlhf/parquet_to_pref.py soda-a-ai-sets.parquet --out data/rlhf/pref.json
-
-# B1 and any RLHF arm: start from B0 and use it as the frozen reference. The configs
-# default to work_dirs/b0_reference/epoch_6.pth, where the command above leaves it:
+# B1 and any RLHF arm: reads soda-a-ai-sets.parquet directly in memory, starts from B0,
+# and uses B0 as the frozen reference. The configs default to
+# work_dirs/b0_reference/epoch_6.pth, where the command above leaves it:
 python tools/train.py configs/soda_dinov3_rlhf/b1_sft.yaml
 python tools/train.py configs/soda_dinov3_rlhf/b2_hardneg.yaml
 python tools/train.py configs/soda_dinov3_rlhf/p0_decoupled_rnwd.yaml
@@ -60,7 +58,7 @@ images (plain SFT, against forgetting) and half feedback images, AdamW at 1/10 o
 learning rate, 2000 iterations, fp32, global BatchNorm statistics frozen (`freeze_bn: true`
 paired with `EMAHook(update_buffers: false)`), `LoadUnviewedMask` in the feedback
 pipeline, and validation without the scene the feedback came from. Paths (`data_root`,
-the feedback image folder, `data/rlhf/pref.json`) are set there.
+the feedback image folder, `soda-a-ai-sets.parquet`) are set there.
 
 Sweep `pref.beta_loc` over `{1.0, 2.0, 4.0}` (or `pref.ipo_margin` around `0.5`),
 `pref.beta_cls` over `{0.1, 0.3, 0.5}`, and `pref.lambda_edit` / `pref.lambda_cls_pref`
@@ -69,8 +67,9 @@ over `{0.1, 0.5, 1.0}`, and select on held-out zero-prefill gold labels, not on
 
 ## The telemetry
 
-`tools/rlhf/parquet_to_pref.py` reads the annotation tool's `ai_sets.parquet` (AI boxes
-next to approved boxes, per detection job) and writes one record per image:
+`mmrotate/rlhf/telemetry.py` (`convert_telemetry` + `build_pref_instances`) folds the
+annotation tool's `ai_sets.parquet` (AI boxes next to approved boxes, per detection job)
+in memory into one preference record per image:
 
 | Export rows | Becomes |
 |---|---|

@@ -3,7 +3,6 @@
 
 import argparse
 import importlib.util
-import json
 import os.path as osp
 from pathlib import Path
 from types import ModuleType
@@ -77,6 +76,8 @@ def test_arm_config(arm: str) -> None:
     assert loader.sampler.batch_size == loader.batch_size and loader.sampler.source_ratio == [1, 1]
     plain, pref = loader.dataset.datasets
     assert plain.type == 'DOTADataset' and pref.type == 'PrefDOTADataset'
+    assert pref.ann_file.endswith('.parquet')
+    assert pref.class_map == {'vehicle': ['small-vehicle', 'large-vehicle']}
     assert plain.metainfo == pref.metainfo
     assert tuple(plain.metainfo.classes) == tuple(sft.train_dataloader.dataset.metainfo.classes)
     assert plain.pipeline == sft.train_dataloader.dataset.pipeline
@@ -120,8 +121,10 @@ def test_arm_config(arm: str) -> None:
 
 @pytest.mark.parametrize('arm', ['b0_reference', 'p0_decoupled_rnwd', 'p1_dpo'])
 def test_smoke_overrides(arm: str, tmp_path: Path) -> None:
-    pref = tmp_path / 'pref.json'
-    pref.write_text(json.dumps(dict(data_list=[dict(file_name='00012__800__0___0.jpg')])))
+    pa = pytest.importorskip('pyarrow')
+    pq = pytest.importorskip('pyarrow.parquet')
+    pref = tmp_path / 'telemetry.parquet'
+    pq.write_table(pa.Table.from_pylist([dict(image_path='/tiles/00012__800__0___0.jpg')]), pref)
     args = argparse.Namespace(
         config=f'configs/{SUB}/{arm}.yaml',
         data_root=str(tmp_path),
