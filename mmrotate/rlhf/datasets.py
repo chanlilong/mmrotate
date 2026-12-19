@@ -68,6 +68,7 @@ class PrefDOTADataset(DOTADataset):
         include_unshown: bool = False,
         use_reliability_weight: bool = True,
         reliability_floor: float = 0.1,
+        reliability_prior_n: float = 20.0,
         finished_only: bool = True,
         services: Sequence[str] | None = None,
         exclude_image_annotators: Sequence[int] | None = None,
@@ -84,6 +85,7 @@ class PrefDOTADataset(DOTADataset):
         self.include_unshown = include_unshown
         self.use_reliability_weight = use_reliability_weight
         self.reliability_floor = reliability_floor
+        self.reliability_prior_n = reliability_prior_n
         self.finished_only = finished_only
         self.services = None if services is None else tuple(services)
         self.exclude_image_annotators = (
@@ -110,6 +112,7 @@ class PrefDOTADataset(DOTADataset):
             include_unshown=self.include_unshown,
             use_reliability_weight=self.use_reliability_weight,
             reliability_floor=self.reliability_floor,
+            reliability_prior_n=self.reliability_prior_n,
             finished_only=self.finished_only,
             services=self.services,
             exclude_image_annotators=self.exclude_image_annotators,

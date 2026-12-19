@@ -80,19 +80,40 @@ in memory into one preference record per image:
 | approved `fn` that no job proposed | **add** pair |
 | AI `unresolved` | ignore box |
 
-Optional columns exported by `qgis_annotations` (`viewport_coverage`, `zoom_edit`,
-`annotator_reliability`, `model_classes`, `cell_finished`, `annotator_id`, `service`) are
-read automatically by `convert_telemetry`:
+Optional columns exported by `qgis_annotations` (`viewport_coverage`,
+`viewport_coverage_by_service`, `zoom_edit`, `annotator_reliability`,
+`annotator_reliability_n`, `model_classes`, `cell_finished`, `annotator_id`,
+`annotator_ids`, `service`) are read automatically by `convert_telemetry`:
 
 - `viewport_coverage` (or `unviewed_mask` / `unviewed_polygons`) is rasterized by
   `LoadUnviewedMask` into a binary spatial mask so `RandomFlip` and `PrefRandomRotate`
   transform arbitrary non-rectangular unviewed regions via nearest-neighbor interpolation.
-- `zoom_edit` (`screen-px / image-px`) drives both screen-pixel $W_2$ jitter filtering
-  (`jitter_screen_px=2.0`) and zoom-aware R-NWD `C_pair`.
-- `annotator_reliability` scales pair weights (`use_reliability_weight=True`, floor `0.1`).
+  - The export covers every finished cell whole (`source: cell`, no `max_zoom`), and adds
+    the views held while sweeping it on top (`source: viewport`). A trace never takes area
+    away.
+  - `min_zoom: 0.0` (the default here) trusts the K clears, so a finished cell is viewed
+    whole. `min_zoom > 0` keeps only the area actually held on screen at that zoom, and
+    leaves untraced cells unviewed. That is stricter, and it masks everything in data
+    that has no viewport trace.
+  - Dwell is idle-corrected by the export. A break away from the screen does not count
+    as looking.
+- `services=[...]` narrows the mask to those services' own coverage
+  (`viewport_coverage_by_service`, or the dropped cells' rectangles on older exports). A
+  cell only another service searched holds approved boxes whose rows were dropped; read
+  as viewed, they would train as background.
+- `zoom_edit` (`screen-px / image-px`, the highest zoom over the edits that shaped the
+  box) drives both screen-pixel $W_2$ jitter filtering (`jitter_screen_px=2.0`) and
+  zoom-aware R-NWD `C_pair`.
+- `annotator_reliability` scales pair weights (`use_reliability_weight=True`, floor
+  `0.1`), shrunk toward the mean by `annotator_reliability_n`
+  (`reliability_prior_n=20`). The export leaves it null when one opinion per box was asked
+  for.
+- `exclude_image_annotators` drops every image anyone listed in `annotator_ids` touched.
 - `model_classes` populates `reviewed_classes` for fixed-class detectors even when a class
   has zero instances on an image.
 - `cell_finished=False` rows are skipped by default (`finished_only=True`).
+- `basename_collisions` in the stats counts images that share a file name and were folded
+  into one (`group_by='image_path'` keeps them apart).
 
 What `soda-a-ai-sets.parquet` (SAM 3.1, prompt `vehicle`, 6 tiles) contains: 195 final
 boxes, 181 accepts, 15 edits, 37 deleted boxes, 1 ignore box. Things to know before

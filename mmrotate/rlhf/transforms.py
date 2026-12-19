@@ -40,11 +40,17 @@ class LoadUnviewedMask(BaseTransform):
        viewed viewport polygons; the complement of polygons meeting ``min_dwell_s`` and
        ``min_zoom`` is marked unviewed (1).
 
+    An item without ``dwell_s`` passes the dwell floor (its dwell is unknown, not
+    short). An item without ``max_zoom`` passes only while ``min_zoom`` is 0: the
+    annotation tool's ``source='cell'`` items cover a finished cell whole and carry no
+    zoom, so ``min_zoom > 0`` keeps only the area actually held on screen at that zoom
+    and leaves an untraced cell unviewed.
+
     Args:
         min_dwell_s: Minimum dwell time (seconds) for a viewport polygon to count as
             viewed.
         min_zoom: Minimum display zoom (screen-px / image-px) for a viewport polygon to
-            count as viewed.
+            count as viewed; ``0`` trusts every polygon whatever its zoom.
     """
 
     def __init__(self, min_dwell_s: float = 0.5, min_zoom: float = 0.0) -> None:
@@ -80,8 +86,11 @@ class LoadUnviewedMask(BaseTransform):
                 dwell_raw = item.get('dwell_s')
                 zoom_raw = item.get('max_zoom')
                 dwell = self.min_dwell_s if dwell_raw is None else float(dwell_raw)
-                zoom = self.min_zoom if zoom_raw is None else float(zoom_raw)
-                if dwell >= self.min_dwell_s and zoom >= self.min_zoom:
+                if zoom_raw is None:
+                    zoom_ok = self.min_zoom <= 0
+                else:
+                    zoom_ok = float(zoom_raw) >= self.min_zoom
+                if dwell >= self.min_dwell_s and zoom_ok:
                     cv2.fillPoly(mask, [_poly_to_pts(item['poly'])], 0)
 
         if mask is not None:

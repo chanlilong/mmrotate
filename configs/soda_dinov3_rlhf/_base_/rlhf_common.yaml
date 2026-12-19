@@ -72,6 +72,8 @@ train_dataloader:
         type_weights: {edit: 1.0, delete: 1.0, add: 1.0, relabel: 1.0}
         pipeline:
           - {type: mmdet.LoadImageFromFile, backend_args: null}
+          # min_zoom 0.0 trusts the K clears: a finished cell is viewed whole. > 0 keeps
+          # only the area held on screen at that zoom (untraced cells stay unviewed)
           - {type: LoadUnviewedMask, min_dwell_s: 0.5, min_zoom: 0.0}
           - {type: mmdet.LoadAnnotations, with_bbox: true, box_type: qbox}
           - {type: ConvertBoxType, box_type_mapping: {gt_bboxes: rbox}}
