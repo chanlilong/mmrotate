@@ -2,6 +2,7 @@
 """Tests for in-memory parquet telemetry conversion (mmrotate.rlhf.telemetry) and proxy tool."""
 
 import importlib.util
+import json
 import math
 import os.path as osp
 import sys
@@ -530,3 +531,96 @@ def test_reliability_weights_model_classes_and_filters() -> None:
     res_excl = convert_telemetry(rows, class_map=CLASS_MAP, exclude_image_annotators=[10])
     assert [r['file_name'] for r in res_excl['data_list']] == ['other.jpg']
     assert res_excl['metainfo']['stats']['images_excluded_annotator'] == 1
+
+
+def _cell(x0: float) -> dict[str, float]:
+    return dict(cell_x0=x0, cell_y0=0.0, cell_x1=x0 + 100.0, cell_y1=100.0)
+
+
+def _square(x0: float, source: str = 'cell') -> dict[str, object]:
+    return dict(poly=[[x0, 0], [x0 + 100, 0], [x0 + 100, 100], [x0, 100]], source=source)
+
+
+def test_keeping_one_service_keeps_only_its_coverage() -> None:
+    """A cell only the dropped service searched must not read as viewed background."""
+    coverage = [_square(0.0), _square(100.0)]
+    by_service = json.dumps({'rtmdet': [_square(0.0)], 'redet': [_square(100.0)]})
+    rows = [
+        # rtmdet searched cell 0; redet cell 100, where a human approved a box
+        _row('approved', 'tp_unchanged', 1, job=1, service='rtmdet', **_cell(0.0)),
+        _row(
+            'ai', 'tp_unchanged', 1, job=1, service='rtmdet', partner_id=1.0, iou=1.0, **_cell(0.0)
+        ),
+        _row('approved', 'fn', 2, job=2, service='redet', **_cell(100.0), **_box(150.0, 50.0)),
+    ]
+    for r in rows:
+        r['viewport_coverage'] = json.dumps(coverage)
+
+    # an export that says per service: the kept service's own entry
+    with_by = [dict(r, viewport_coverage_by_service=by_service) for r in rows]
+    (rec,) = convert_telemetry(with_by, class_map=CLASS_MAP, services=['rtmdet'])['data_list']
+    assert rec['viewport_coverage'] == [_square(0.0)]
+
+    # an older export: the redet-only cell's items are taken out by its rectangle
+    res = convert_telemetry(rows, class_map=CLASS_MAP, services=['rtmdet'])
+    (rec,) = res['data_list']
+    assert rec['viewport_coverage'] == [_square(0.0)]
+    assert res['metainfo']['stats']['coverage_items_dropped_service'] == 1
+    # the box approved there is not in the final set, and its cell is not viewed
+    assert [f['id'] for f in rec['final_instances']] == ['1']
+
+    # keeping every service keeps every cell
+    (rec_all,) = convert_telemetry(rows, class_map=CLASS_MAP)['data_list']
+    assert rec_all['viewport_coverage'] == coverage
+
+
+def test_holding_out_an_annotator_reads_everyone_on_the_row() -> None:
+    rows = [
+        # bob (11) only accepted this box; alice (10) made the decisive edit
+        _row('approved', 'tp_unchanged', 1, annotator_id=10, annotator_ids='[10, 11]'),
+        _row(
+            'approved',
+            'fn',
+            2,
+            image_path='/data/images/other.jpg',
+            annotator_id=12,
+            annotator_ids='[12]',
+        ),
+    ]
+    res = convert_telemetry(rows, class_map=CLASS_MAP, exclude_image_annotators=[11])
+    assert [r['file_name'] for r in res['data_list']] == ['other.jpg']
+
+
+def test_a_thinly_measured_reliability_is_shrunk_toward_the_mean() -> None:
+    rows = [
+        # alice: 1.0 on 3 decisions; bob: 0.5 on 297 -> the weighted mean is 0.505
+        _row(
+            'approved',
+            'fn',
+            1,
+            annotator_id=10,
+            annotator_reliability=1.0,
+            annotator_reliability_n=3,
+        ),
+        _row(
+            'approved',
+            'fn',
+            2,
+            annotator_id=11,
+            annotator_reliability=0.5,
+            annotator_reliability_n=297,
+            **_box(200.0, 50.0),
+        ),
+    ]
+    res = convert_telemetry(rows, class_map=CLASS_MAP, fn_per_job=True)
+    adds = {p['chosen']: p['weight'] for p in res['data_list'][0]['pairs']}
+    prior = (3 * 1.0 + 297 * 0.5) / 300
+    assert res['metainfo']['reliability_prior'] == pytest.approx(prior, abs=1e-4)
+    assert adds['1'] == pytest.approx((3 * 1.0 + 20 * prior) / 23, abs=1e-4)
+    assert adds['2'] == pytest.approx((297 * 0.5 + 20 * prior) / 317, abs=1e-4)
+    # no pseudo-count: the raw rates
+    raw = convert_telemetry(rows, class_map=CLASS_MAP, fn_per_job=True, reliability_prior_n=0)
+    assert {p['chosen']: p['weight'] for p in raw['data_list'][0]['pairs']} == {
+        '1': 1.0,
+        '2': 0.5,
+    }

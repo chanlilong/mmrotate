@@ -425,6 +425,24 @@ def test_load_unviewed_mask_from_png_and_polygons(tmp_path: Path) -> None:
     assert res_null['gt_seg_map'][10, 48] == 0
     assert res_null['gt_seg_map'][48, 48] == 1  # bottom-right quadrant unviewed
 
+    # A zoom floor: a cell item (no max_zoom) cannot pass it, only views held at it
+    cov_zoom = [
+        dict(poly=[[0, 0], [64, 0], [64, 64], [0, 64]], source='cell', dwell_s=30.0),
+        dict(poly=[[0, 0], [32, 0], [32, 32], [0, 32]], source='viewport', max_zoom=2.0),
+        dict(poly=[[32, 32], [64, 32], [64, 64], [32, 64]], source='viewport', max_zoom=0.1),
+    ]
+    res_zoom = LoadUnviewedMask(min_dwell_s=0.5, min_zoom=0.5).transform(
+        dict(img_shape=(SIZE, SIZE), pref=dict(viewport_coverage=cov_zoom))
+    )
+    assert res_zoom['gt_seg_map'][10, 10] == 0  # held at 2x
+    assert res_zoom['gt_seg_map'][48, 48] == 1  # only seen at 0.1x
+    assert res_zoom['gt_seg_map'][10, 48] == 1  # nobody traced it
+    # with no floor the cell item covers the whole cell
+    res_trust = LoadUnviewedMask(min_dwell_s=0.5, min_zoom=0.0).transform(
+        dict(img_shape=(SIZE, SIZE), pref=dict(viewport_coverage=cov_zoom))
+    )
+    assert int(res_trust['gt_seg_map'].sum()) == 0
+
     # Empty viewport_coverage (no finished cells) marks entire image unviewed
     res_empty = LoadUnviewedMask().transform(
         dict(img_shape=(SIZE, SIZE), pref=dict(viewport_coverage=[]))
