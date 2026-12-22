@@ -9,6 +9,11 @@ at the ViT's 1280 / 1152 channels. The **narrow adapter** (`adapter_dim`, [secti
 runs the whole CNN branch and the neck at 512 channels and makes the C-RADIOv4 step 1.9x faster than the CoMer
 low-memory config (1.6x faster than the full-width fast config).
 
+The **Triton configs** (`*-tov-exactvit-triton_*` for ViT-S, `*-narrow512-triton2_*` for SO400M) compute the same model
+faster: the ViT-S step takes 17 to 22% less time, and checkpoints load both ways. Timings on Ada and Blackwell, also
+against ConvNeXt-T RTMDet and Dynamic DETR, are in
+[`TRITON_KERNEL_ANALYSIS.md`, section 6](TRITON_KERNEL_ANALYSIS.md#6-second-round-ada-and-blackwell-vit-s-and-so400m).
+
 ## Result
 
 The target was a 10x faster training step. That is not reachable: the parts of the step that are not the
