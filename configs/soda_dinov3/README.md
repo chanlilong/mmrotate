@@ -24,15 +24,15 @@ in `work_dirs/soda_dinov3/false_alarms.md` and `fppi_recall.png`.
 | ConvNeXt-T + DCFL | 37.2 | 74.3 | 32.1 | 12.1 | 29.0 | 46.0 | 41.4 | 28.6 | 32.8 | 40.5 |
 | CoMer, no injector | 37.0 | 75.5 | 31.5 | 11.9 | 28.4 | 44.1 | 40.2 | 34.0 | 32.1 | 38.8 |
 | CoMer | 38.4 | 77.3 | 33.3 | 13.4 | 29.7 | 47.7 | 41.7 | 36.4 | 31.7 | 39.0 |
-| CoMer + LoRA | 38.2 | **77.7** | 32.8 | 13.8 | 30.6 | 47.7 | 39.8 | 35.8 | 33.8 | 38.3 |
+| CoMer + LoRA | 38.2 | 77.7 | 32.8 | 13.8 | 30.6 | 47.7 | 39.8 | 35.8 | 33.8 | 38.3 |
 | CoMer + NWD-RKA | 35.6 | 73.9 | 29.2 | 12.3 | 26.7 | 44.1 | 39.6 | 30.9 | 25.2 | 36.4 |
 | CoMer + NWD-DSL-RKA | 38.4 | 77.6 | 32.9 | 13.3 | 29.9 | 47.9 | 40.5 | 36.3 | 33.2 | 39.6 |
 | CoMer + DCFL | 37.0 | 75.3 | 30.9 | 12.6 | 28.7 | 45.6 | 41.9 | 29.3 | 33.1 | 38.5 |
 | Fast CoMer | 38.1 | 77.0 | 32.9 | 12.8 | 29.0 | 48.0 | 40.6 | – | – | 39.1 |
 | Fast CoMer + RiO-DETRv2 (NMS-free) | 37.5 | 73.3 | 33.9 | 13.1 | 29.9 | 46.9 | 40.5 | 37.3 | 34.5 | 37.6 |
-| Fast CoMer + RiO-DETRv2, NMS 0.1 added | 37.9 | 75.4 | 33.5 | 13.1 | 30.0 | 47.8 | 41.6 | 37.7 | 33.0 | – |
-| **Fast CoMer + Dynamic DETR decoder (NMS-free)** | **40.3** | 77.3 | **37.4** | **14.3** | **31.7** | **50.0** | **43.9** | **38.0** | **37.6** | **40.8** |
-| Fast CoMer + Dynamic DETR decoder, NMS 0.1 added | 39.8 | 76.9 | 36.7 | 14.2 | 31.4 | 48.4 | 43.7 | 37.7 | 35.3 | – |
+| Fast CoMer + RiO-DETRv2, NMS 0.1 added | 38.6 | 76.8 | 34.0 | 13.5 | 30.5 | 48.5 | 42.0 | 37.8 | 37.5 | – |
+| **Fast CoMer + Dynamic DETR decoder (NMS-free)** | **40.3** | 77.3 | **37.4** | 14.3 | 31.7 | 50.0 | 43.9 | **38.0** | 37.6 | **40.8** |
+| Fast CoMer + Dynamic DETR decoder, NMS 0.1 added | **40.4** | **78.3** | 37.3 | **14.6** | **31.9** | **50.1** | **44.1** | **38.0** | **39.7** | – |
 
 The last five rows use the faster CoMer recipe
 ([`tov-exactvit`](../../mmrotate/models/backbones/comer_fast/COMER_FAST.md)), so the baseline for the two
@@ -81,19 +81,24 @@ channels against RTMDet's 128. See [RiO-DETRv2](#rio-detrv2-a-query-based-detect
 [RiO-DETRv2](https://github.com/RicePasteM/RiO-DETRv2)-M predicts up to 1,000 boxes per patch from queries placed
 at the most confident locations. It is trained one-to-one, so it is meant to need no NMS.
 Config: `configs/rio_detr/vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda.yaml`, with the same data, 6 epochs,
-batch size and EMA as the runs above. The NMS rows apply rotated NMS at IoU 0.1, the RTMDet runs' setting, to the
-saved test predictions of the same checkpoint. One seed.
+batch size and EMA as the runs above. The NMS rows apply rotated NMS at IoU 0.1 within each class, the RTMDet runs'
+setting, to the saved test predictions of the same checkpoint (`tools/dynamic_detr/nms_report.py`). One seed.
 
-- **It does not beat the dense detectors.** It is 0.6 mAP behind RTMDet on the same backbone recipe (37.5 vs 38.1),
-  and 0.2 behind with NMS (37.9), which is close to the seed noise.
+> **Corrected on 2026-12-23.** The NMS rows of RiO-DETRv2 and Dynamic DETR first came from NMS across classes, by mistake:
+> mmcv 2.1's `nms_rotated` ignores its `labels` argument, so a car could remove an overlapping truck. They read 37.9 and
+> 39.8 mAP, and are 38.6 and 40.4 with NMS per class (`batched_nms`). The NMS-free rows were right.
+
+- **NMS-free, it does not beat the dense detectors; with NMS it does, narrowly.** Without NMS it is 0.6 mAP behind RTMDet
+  on the same backbone recipe (37.5 vs 38.1). With NMS it is 0.5 ahead (38.6), and level with the best RTMDet runs at
+  dense-safe settings (38.5).
 - **Boxes are tight, ranking is the weak point.** Its AP75 (33.9) and large-vehicle AP (34.5) are above every RTMDet
   run in the table, but its AP50 is 3.7 below the same-backbone RTMDet.
 - **It is not really NMS-free after 6 epochs.** At its best-F1 threshold, 35% of its false positives are second boxes
-  on an object it already found. NMS removes them: AP50 +2.0, and 40% fewer false positives at 70% recall (3.00 → 1.80
-  per patch). It costs 0.5 AP75 and 1.5 large-vehicle AP.
+  on an object it already found. NMS removes them: +1.1 mAP, AP50 +3.5, large vehicles +3.0, and 40% fewer false
+  positives at 70% recall (3.00 → 1.81 per patch).
 - **The small-vehicle lead is mostly a test-setting effect.** CoMer's 36.4 rises to 37.8 with dense-safe settings
-  ([below](#re-test-with-dense-safe-test-settings)), level with RiO-DETRv2 + NMS (37.7). The large-vehicle lead
-  (34.5, against 33.8 for CoMer + LoRA) is small and only holds without NMS.
+  ([below](#re-test-with-dense-safe-test-settings)), level with RiO-DETRv2 + NMS (37.8). The large-vehicle lead is
+  small without NMS (34.5, against 33.8 for CoMer + LoRA) and clear with it (37.5).
 - **Training length:** val_mini mAP per epoch was 19.6 / 28.6 / 34.0 / 35.9 / 37.1 / 37.6. Its authors train for
   72–160 epochs, so it may gain more from a longer schedule than RTMDet does; not tested.
 
@@ -111,8 +116,8 @@ Config: `configs/dynamic_detr/vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-ri
 - **The gain is in tight boxes.** AP75 is 37.4, against 33.9 for RiO-DETRv2 and 32.9 for RTMDet. AP50 (77.3) is level
   with RTMDet's (77.0). Large vehicles gain 3.1 AP over RiO-DETRv2.
 - **It does not need NMS for AP, but NMS cuts false alarms.** 16.5% of its false positives at best F1 are duplicates,
-  against 35% for RiO-DETRv2. NMS costs 0.5 mAP and 2.2 large-vehicle AP, and lowers the false positives at 70% recall
-  from 2.28 to 1.84 per patch.
+  against 35% for RiO-DETRv2. NMS adds only 0.2 mAP (40.4), but 2.1 large-vehicle AP, and lowers the false positives at
+  70% recall from 2.28 to 1.84 per patch. With NMS on both, the lead over RiO-DETRv2 is 1.8 mAP.
 - **It still makes more false alarms than RTMDet on CoMer** (1.38–1.50 at 70% recall). See
   [False alarms](#false-alarms).
 - **Cost:** 6.3 h for 6 epochs with validation on an RTX 3090, against 3.9 h for RiO-DETRv2. A test batch of 8 patches
@@ -237,9 +242,9 @@ patch, over all 30,974 test patches, 16,310 of them without objects.
 | ViTDet + LoRA | 79.4 | 59.6 | 1.03 | 2.67 | – | 83.1 / 68.9 | 63 |
 | Fast CoMer | – | – | – | 1.50 | – | – | – |
 | Fast CoMer + RiO-DETRv2 (NMS-free) | **91.1** | 55.7 | 1.39 | 3.00 | 7.50 | 77.6 / 71.9 | 52 (+ 35 duplicates) |
-| Fast CoMer + RiO-DETRv2, NMS 0.1 added | 87.0 | 61.6 | 0.90 | 1.80 | 4.28 | 80.9 / **76.5** | 84 |
+| Fast CoMer + RiO-DETRv2, NMS 0.1 added | 88.1 | 61.6 | 0.90 | 1.81 | 4.34 | 80.7 / **76.6** | 83 |
 | Fast CoMer + Dynamic DETR decoder (NMS-free) | 91.0 | 60.7 | 0.94 | 2.28 | 6.70 | 81.7 / 71.8 | 66 (+ 17 duplicates) |
-| Fast CoMer + Dynamic DETR decoder, NMS 0.1 added | 87.1 | 62.9 | 0.79 | 1.84 | 5.15 | 82.8 / 73.6 | 83 |
+| Fast CoMer + Dynamic DETR decoder, NMS 0.1 added | 88.6 | 62.9 | 0.79 | 1.84 | 5.08 | 82.5 / 73.8 | 81 |
 
 Max recall counts detections with score ≥ 0.05 in every row. Only FPPI at 70% recall was recorded for the Fast
 CoMer run.
@@ -247,11 +252,11 @@ CoMer run.
 - **CoMer, CoMer + LoRA and NWD-DSL-RKA are the cleanest.** At 70% recall they make about 1.4 false positives per
   patch, about half ConvNeXt-T's.
 - **RiO-DETRv2 makes more false alarms than the DSL runs on CoMer at 60–70% recall:** 3.00 per patch at 70% recall
-  without NMS and 1.80 with it, against 1.38–1.50. At 80% recall, with NMS, it catches up (4.28 against 4.05–4.54).
+  without NMS and 1.81 with it, against 1.38–1.50. At 80% recall, with NMS, it catches up (4.34 against 4.05–4.54).
   On patches without objects it makes 0.59 (NMS-free) or 0.93 (with NMS) false positives at its best-F1 threshold.
 - **The Dynamic DETR decoder has the best mAP but not the fewest false alarms.** Without NMS it makes 2.28 per patch at
   70% recall, fewer than RiO-DETRv2 (3.00) but about 50% more than the DSL runs on CoMer. NMS brings it to 1.84, level
-  with RiO-DETRv2 + NMS (1.80), and at 80% recall it is worse than that run (5.15 against 4.28). Its mAP lead comes from
+  with RiO-DETRv2 + NMS (1.81), and at 80% recall it is worse than that run (5.08 against 4.34). Its mAP lead comes from
   tighter boxes, which this table, at IoU 0.5, does not reward. On patches without objects it makes 0.65 (NMS-free) or
   0.79 (with NMS) false positives at its best-F1 threshold.
 - **Most false alarms of the RTMDet runs are background:** 70–78% are detections with IoU < 0.1 to every
@@ -273,18 +278,18 @@ Recall over all detections (score ≥ 0.05), by number of objects in the test pa
 
 | objects / patch | patches | CoMer | NWD-DSL-RKA | CoMer + DCFL | ConvNeXt-T + DCFL | RiO-DETRv2 | RiO-DETRv2 + NMS | Dynamic DETR | Dynamic DETR + NMS | DCFL detections / patch |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 1–49 | 12,422 | 89.2 | 89.6 | 89.5 | 90.3 | 94.1 | 89.4 | 93.9 | 89.6 | 51 |
-| 50–199 | 1,670 | 87.4 | 87.6 | 86.3 | 86.4 | 93.9 | 88.3 | 93.6 | 89.0 | 207 |
-| 200–499 | 455 | 85.9 | 86.3 | 71.8 | 71.6 | 92.0 | 88.0 | 92.2 | 88.2 | 304 |
-| ≥ 500 | 117 | 80.9 | 81.8 | **44.6** | **37.6** | 81.5 | 80.4 | 81.2 | 79.0 | 460 (CoMer: 781) |
+| 1–49 | 12,422 | 89.2 | 89.6 | 89.5 | 90.3 | 94.1 | 91.3 | 93.9 | 91.5 | 51 |
+| 50–199 | 1,670 | 87.4 | 87.6 | 86.3 | 86.4 | 93.9 | 90.0 | 93.6 | 90.7 | 207 |
+| 200–499 | 455 | 85.9 | 86.3 | 71.8 | 71.6 | 92.0 | 88.6 | 92.2 | 89.7 | 304 |
+| ≥ 500 | 117 | 80.9 | 81.8 | **44.6** | **37.6** | 81.5 | 80.5 | 81.2 | 80.0 | 460 (CoMer: 781) |
 
 The Dynamic DETR decoder finds almost the same share as RiO-DETRv2 in every bucket, with slightly fewer boxes (229 and
 797 per patch in the first two). Both share the limit of 1,000 queries, which caps them in the densest patches.
 
 RiO-DETRv2 (on Fast CoMer) finds more objects than RTMDet in all but the densest patches, but outputs far more boxes:
-262 per patch in the 1–49 bucket and 826 in the 50–199 bucket. With NMS its recall is within about
-2 points of the DSL runs in every bucket. At ≥ 500 objects, without NMS, it always outputs all 1,000 boxes, for about
-820 objects per patch.
+262 per patch in the 1–49 bucket and 826 in the 50–199 bucket. With NMS its recall is still up to
+3 points above the DSL runs' below 500 objects, and about 1 point below NWD-DSL-RKA's in the densest patches. At ≥ 500
+objects, without NMS, it always outputs all 1,000 boxes, for about 820 objects per patch.
 
 Up to about 200 objects per patch, DCFL matches the baselines. In car parks it outputs about 460 boxes for about
 820 objects. Since small vehicles are 63% of the objects, this one failure explains DCFL's small-vehicle AP and its
