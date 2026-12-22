@@ -1,0 +1,32 @@
+# cradiov4-so400m-comer-fast-narrow512-triton with the second round of kernels. Same
+# architecture, parameters, state-dict keys and maths: checkpoints of the narrow512 and
+# narrow512-triton configs load into this one and back.
+#
+# - triton_vit_chain: residual adds fused with the next LayerNorm across ViT blocks, and
+#   the attention backward writes the packed qkv gradient directly.
+# - Triton neck / head: channels-last maps, SyncBN + SiLU as one kernel.
+# - Fast assigner and head targets: two GPU-CPU round trips per image.
+# No checkpointing: batch 2 fits 24 GB, batch 4 fits 48 GB. On Turing cards use fp16
+# (--cfg-options optim_wrapper.dtype=float16); they have no bf16 matmuls.
+# Measurements: mmrotate/models/backbones/comer_fast/TRITON_KERNEL_ANALYSIS.md, section 6.
+_base_: ./cradiov4-so400m-comer-fast-narrow512-triton_rtmdet-p2-nwd-dsl-rka-3x-dota_ms.yaml
+
+model:
+  backbone:
+    triton_vit: false
+    triton_vit_chain: true
+  neck: {type: TritonCSPNeXtPAFPN}
+  bbox_head: {type: TritonRotatedRTMDetSepBNHead}
+  train_cfg:
+    assigner: {type: FastRankingDynamicSoftLabelAssigner}
+
+# The EMA updates in grouped calls instead of a few per parameter.
+custom_hooks:
+  - type: EMAHook
+    ema_type: ForeachFrozenSharedExpMomentumEMA
+    momentum: 0.0002
+    update_buffers: true
+    priority: 49
+
+# Without the search cuDNN picks a slow channels-last algorithm for this neck on Ada.
+env_cfg: {cudnn_benchmark: true}

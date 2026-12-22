@@ -153,6 +153,9 @@ class Scopes:
             if group is not None:
                 module.register_forward_pre_hook(self._enter(group))
                 module.register_forward_hook(self._exit, always_call=True)
+        vit = getattr(model.backbone, 'vit', None)
+        if hasattr(vit, 'run_blocks'):  # a fused chain does not call the blocks' hooks
+            vit.run_blocks = self.wrap('vit_blocks', vit.run_blocks)
         head = model.bbox_head
         head.loss_by_feat = self.wrap('assign_loss', head.loss_by_feat)
         self._checkpoint = cp.checkpoint

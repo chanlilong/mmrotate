@@ -254,12 +254,12 @@ NWD_BASELINE = 'soda_dinov3/vits-dinov3-comer_rtmdet-p2-nwd-dsl-rka-6e-soda.yaml
 
 def test_configs_found() -> None:
     real = sorted(p.name for p in real_config_dir(SUB).glob('*.yaml'))
-    assert real == CONFIGS and len(SODA) == 10
+    assert real == CONFIGS and len(SODA) == 12
 
 
 @pytest.mark.parametrize('name', SODA)
 def test_soda_config_differs_from_baseline_only_in_speed_switches(name: str) -> None:
-    nwd = 'nwd-dsl-rka' in name
+    nwd, triton = 'nwd-dsl-rka' in name, '-triton_' in name
     cfg, base = real_config(f'{SUB}/{name}'), real_config(NWD_BASELINE if nwd else BASELINE)
     for key in ('test_cfg', 'data_preprocessor'):
         assert cfg.model[key] == base.model[key], key
@@ -267,13 +267,15 @@ def test_soda_config_differs_from_baseline_only_in_speed_switches(name: str) -> 
         assert cfg[key] == base[key], key
     # exact drop-ins: same head / assigner / optimiser arguments under faster types
     head, assigner = dict(cfg.model.bbox_head), dict(cfg.model.train_cfg.assigner)
-    assert head.pop('type') == 'FastTargetsRotatedRTMDetSepBNHead'
+    assert head.pop('type') == f'{"Triton" if triton else "FastTargets"}RotatedRTMDetSepBNHead'
     assert head == {k: v for k, v in base.model.bbox_head.items() if k != 'type'}
-    if nwd:  # RankingDynamicSoftLabelAssigner is already chunked
-        assert assigner == dict(base.model.train_cfg.assigner)
-    else:
-        assert assigner.pop('type') == 'ChunkedDynamicSoftLabelAssigner'
-        assert assigner == {k: v for k, v in base.model.train_cfg.assigner.items() if k != 'type'}
+    base_assigner = dict(base.model.train_cfg.assigner)
+    kind, base_kind = assigner.pop('type'), base_assigner.pop('type')
+    assert assigner == base_assigner
+    if triton:
+        assert kind == f'Fast{"Ranking" if nwd else ""}DynamicSoftLabelAssigner'
+    else:  # RankingDynamicSoftLabelAssigner is already chunked
+        assert kind == (base_kind if nwd else 'ChunkedDynamicSoftLabelAssigner')
     optim = dict(cfg.optim_wrapper)
     assert optim.pop('constructor') == 'MergedGroupsOptimWrapperConstructor'
     assert optim == dict(base.optim_wrapper)
@@ -281,6 +283,8 @@ def test_soda_config_differs_from_baseline_only_in_speed_switches(name: str) -> 
     width = cfg.model.backbone.get('adapter_dim', 384)
     assert neck.pop('in_channels') == cfg.model.backbone.get('out_channels', [width] * 4)
     base_neck.pop('in_channels')
+    if triton:
+        assert neck.pop('type') == f'Triton{base_neck.pop("type").removeprefix("mmdet.")}'
     assert neck == base_neck
     backbone = cfg.model.backbone
     assert backbone.freeze_vit is True and backbone.with_cp is False

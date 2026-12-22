@@ -1,0 +1,23 @@
+# vits-dinov3-comer-fast-tov-exactvit_rtmdet-p2-6e-soda.yaml
+# with Triton kernels in the adapter, the frozen DINOv3 blocks, the neck and the head, and
+# an assigner with two GPU-CPU round trips per image. Same architecture, parameters,
+# state-dict keys and maths: checkpoints load both ways.
+# Measurements: mmrotate/models/backbones/comer_fast/TRITON_KERNEL_ANALYSIS.md, section 6.
+_base_: ./vits-dinov3-comer-fast-tov-exactvit_rtmdet-p2-6e-soda.yaml
+
+model:
+  backbone:
+    triton_adapter: true
+    triton_vit_chain: true
+  neck: {type: TritonCSPNeXtPAFPN}
+  bbox_head: {type: TritonRotatedRTMDetSepBNHead}
+  train_cfg:
+    assigner: {type: FastDynamicSoftLabelAssigner}
+
+# The EMA updates in grouped calls instead of a few per parameter.
+custom_hooks:
+  - type: EMAHook
+    ema_type: ForeachFrozenSharedExpMomentumEMA
+    momentum: 0.0002
+    update_buffers: true
+    priority: 49

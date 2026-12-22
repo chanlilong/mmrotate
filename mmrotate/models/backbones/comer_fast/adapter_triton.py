@@ -228,6 +228,7 @@ class _FusedAddAmpLayerNormFn(Function):
         bias: Tensor,
         eps: float,
     ) -> tuple[Tensor, Tensor]:
+        ctx.set_materialize_grads(False)  # an unused output has no gradient to add
         dtype = autocast_dtype(x) or x.dtype
         x = x.to(dtype).contiguous()
         has_delta = delta is not None
@@ -257,10 +258,14 @@ class _FusedAddAmpLayerNormFn(Function):
     @staticmethod
     @custom_bwd(device_type='cuda')
     def backward(
-        ctx: FunctionCtx, grad_y: Tensor, grad_res: Tensor | None
+        ctx: FunctionCtx, grad_y: Tensor | None, grad_res: Tensor | None
     ) -> tuple[Tensor | None, ...]:
         res, mean, rstd, weight = ctx.saved_tensors
         M, C = res.shape
+        if grad_y is None:
+            if grad_res is None:
+                return None, None, None, None, None
+            grad_y = torch.zeros_like(res).view(ctx.orig_shape)
         grad_y = grad_y.contiguous().view(M, C)
         has_dres = grad_res is not None
         dres2d = grad_res.contiguous().view(M, C) if has_dres else grad_y
