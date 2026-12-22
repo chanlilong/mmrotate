@@ -259,6 +259,21 @@ Speed of the proxy configs (one RTX 3090, 8 x 800², synthetic batches):
 | `tov-exactvit-narrow192` | 0.568 | 2.02x | 13.9 | 7.1 |
 | `tov-exactvit-narrow128` | 0.500 | 2.29x | 11.4 | 4.5 |
 
+### Triton adapter on the full-width ViT-S
+
+`triton_adapter: true` ([TRITON_KERNEL_ANALYSIS.md](TRITON_KERNEL_ANALYSIS.md)) was built for the narrow C-RADIOv4
+adapter. It also runs on the full-width ViT-S CoMer (384 channels, 6 heads), with the same parameters and with outputs
+and gradients as close to fp32 as PyTorch's (`test_adapter_triton_full_width.py`). The gain there is small:
+
+| RTX 3090, 8 x 800², synthetic, lean Dynamic DETR config | s/step | peak GB |
+|---|---:|---:|
+| PyTorch adapter, `with_cp: false` | 0.760 | 21.9 |
+| `triton_adapter`, `with_cp: false` | 0.731 | 21.9 |
+| `triton_adapter`, `with_cp: true` | 0.773 | 15.2 |
+
+Config: `configs/dynamic_detr/vits-dinov3-comer-fast_dynamic-detr-noenc-lean-q1000-rio-6e-soda.yaml`. `triton_vit` does
+nothing on timm ViTs: it only replaces the C-RADIO `Block`.
+
 ### Recommendation
 
 Provisional, until the ViT-S proxy is trained: **`adapter_dim: 512`** for both C-RADIOv4-H and SO400M

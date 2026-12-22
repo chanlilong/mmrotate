@@ -191,18 +191,21 @@ epoch, so nobody knows yet whether the encoder would improve accuracy. The resul
 
 ## How the variants compare
 
-| | RiO-DETRv2 | **This model** | With encoder | Dynamic DETR |
-|---|---|---|---|---|
-| Config | [`rio-detrv2-m`](../rio_detr/vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda.yaml) | `noenc-q1000-rio` | [`q1000-rio`](vits-dinov3-comer-fast_dynamic-detr-q1000-rio-6e-soda.yaml) | [`q1000-nwd-dsl-rka`](vits-dinov3-comer-fast_dynamic-detr-q1000-nwd-dsl-rka-mink3-6e-soda.yaml) |
-| Encoder | none | **none** | 6 layers | 6 layers |
-| Queries start at | best 1,000 locations | best 1,000 locations | best 1,000 locations | the whole image |
-| Reading the image | a few sampled points | **rotated crop + own filter** | rotated crop + own filter | rotated crop + own filter |
-| Decoder | 3 layers, 4 M | **6 stages, 130 M** | 6 stages, 130 M | 6 stages |
-| Box and score outputs | distributions | distributions | distributions | direct corrections |
-| SODA-A test mAP / AP75 | 37.5 / 33.9 | **40.3 / 37.4** | not finished | not reported |
+| | RiO-DETRv2 | **This model** | Lean version | With encoder | Dynamic DETR |
+|---|---|---|---|---|---|
+| Config | [`rio-detrv2-m`](../rio_detr/vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda.yaml) | `noenc-q1000-rio` | [`noenc-lean-q1000-rio`](vits-dinov3-comer-fast_dynamic-detr-noenc-lean-q1000-rio-6e-soda.yaml) | [`q1000-rio`](vits-dinov3-comer-fast_dynamic-detr-q1000-rio-6e-soda.yaml) | [`q1000-nwd-dsl-rka`](vits-dinov3-comer-fast_dynamic-detr-q1000-nwd-dsl-rka-mink3-6e-soda.yaml) |
+| Encoder | none | **none** | none | 6 layers | 6 layers |
+| Queries start at | best 1,000 locations | best 1,000 locations | best 1,000 locations | best 1,000 locations | the whole image |
+| Reading the image | a few sampled points | **rotated crop + own filter** | rotated crop + own filter, 32 channels | rotated crop + own filter | rotated crop + own filter |
+| Decoder | 3 layers, 4 M | **6 stages, 130 M** | 3 stages, 2 M | 6 stages, 130 M | 6 stages |
+| Box and score outputs | distributions | distributions | distributions | distributions | direct corrections |
+| SODA-A test mAP / AP75 | 37.5 / 33.9 | **40.3 / 37.4** | 37.0 / 31.8 | not finished | not reported |
 
-This model and RiO-DETRv2 differ only in the decoder. The new decoder is also deeper and much larger, so the gain cannot
-be credited to the crops and filters alone.
+This model and RiO-DETRv2 differ only in the decoder, but the new decoder is also deeper and much larger. **The gain needs
+that size.** The lean version keeps the crops and filters but trains as many parameters as RTMDet (19.6 M, against 150 M for
+this model). It scores 37.0, below both RiO-DETRv2 and RTMDet (38.1) on the same backbone recipe. Width, filter size and
+depth were cut together, so which of them matters most is not known; see
+[the SODA-A README](../soda_dinov3/README.md#at-rtmdets-parameter-count-the-lead-is-gone).
 
 Most of the refinement happens early. Reading the trained model out after each stage gives:
 
@@ -245,6 +248,7 @@ Good reading order, following an image through the model:
 | One stage (a–d) | `RiODynamicStage` in the same file |
 | Rotated crop (b) | [`dynamic_detr/roi_pool.py`](../../mmrotate/models/dense_heads/dynamic_detr/roi_pool.py) |
 | Dynamic convolution (c) | `DynamicConv` in [`dynamic_detr/decoder.py`](../../mmrotate/models/dense_heads/dynamic_detr/decoder.py) |
+| Lean version of (c) | `LeanDynamicConv` in [`dynamic_detr/lean_decoder.py`](../../mmrotate/models/dense_heads/dynamic_detr/lean_decoder.py) |
 | Output heads (e) | [`rio_detr/refinement.py`](../../mmrotate/models/dense_heads/rio_detr/refinement.py), [`distributions.py`](../../mmrotate/models/dense_heads/rio_detr/distributions.py) |
 | Matching, losses, denoising | [`matcher.py`](../../mmrotate/models/dense_heads/rio_detr/matcher.py), [`losses.py`](../../mmrotate/models/dense_heads/rio_detr/losses.py), [`denoising.py`](../../mmrotate/models/dense_heads/rio_detr/denoising.py) in `rio_detr/` |
 | The encoder that was left out | [`dynamic_detr/encoder.py`](../../mmrotate/models/dense_heads/dynamic_detr/encoder.py) |
