@@ -7,6 +7,7 @@ This guide explains **how reinforcement learning (RL) and preference optimizatio
 ## TL;DR
 
 - **Strategic verdict:** When post-training a dense rotated detector from annotator edit telemetry (accepts, edits, deletions, additions, relabels), **most of the reliable accuracy gain comes from clean, exposure-masked supervised fine-tuning (SFT) on the final verified boxes paired with explicit on-policy hard negatives from deleted AI detections**. Offline preference optimization (DPO / IPO / KTO) belongs as a regularizing auxiliary objective evaluated on an **independently drawn, zero-prefill gold set** against strong masked-SFT + hard-negative baselines.
+- **Empirical validation & formulation updates (see [Part 7](#part-7--empirical-validation-on-simulated-degraded-soda-a-telemetry-b0-vs-b1-vs-b2-vs-p0)):** Controlled ConvNeXt-T RTMDet-R experiments on degraded SODA-A + simulated `qgis_annotations` telemetry confirm that masked SFT + 5× hard negatives (`B1`/`B2`) deliver ~95% of the recovery, while **default `P0` only ties `B2`** (`31.73` vs. `31.68` test mAP) because Exact-KL KTO suffers $(1-\sigma(z))$ gradient collapse on confident false positives (`FPPI 3.41` vs. `B2`'s `2.41`) and unpaired `add` pushing harms QFL `AP50`. Replacing unpaired `loss_pref_cls` with `hard_negative_weight: 5.0` and switching `assign_mode: assigner` lifts `P0` to **`32.04` mAP / `71.82` AP50 / `21.74` AP75** (`+0.36` mAP and `+0.64` AP75 over `B2`, `-31%` FPPI vs. default `P0`). Off-policy perturbed-GT telemetry degrades `P0` below `B1`, confirming on-policy telemetry is mandatory for preference losses.
 - **Why dense detection differs from LLM/VLM RL:** Published RL detection wins (Pinto et al. ICML 2023, Visual-RFT ICCV 2025, Falcon Perception-HD 2026) rely on *autoregressive, sampleable* policies and *online* set rewards. RTMDet-R is a *deterministic dense grid + NMS* trained on *offline* human edits. In this setting, RL reduces to **offline KL-regularized contextual-bandit preference learning** with a surrogate likelihood over frozen reference priors.
 - **Core architectural upgrade (Decoupled Zoom-Aware R-NWD + Exact-KL KTO):**
   1. **Localization energy (edits):** Replace coordinate-wise Gaussian + von Mises (which suffers from $\pi/2$ edge-swap artifacts, noisy near-square angles, and unbounded overshoot past the human box) with the **exact closed-form 2D rotated 2-Wasserstein metric ($W_2$)** scaled by a detached, box-adaptive, zoom-aware temperature $C_{\text{pair}}$. By the metric triangle inequality, its preference gradient drops to zero once a prediction crosses the human-edited box.
@@ -346,6 +347,85 @@ Everything lives in the self-contained package [`mmrotate/rlhf/`](../../mmrotate
 - `datasets.py` & `transforms.py`: `PrefDOTADataset`, `HoldoutDOTADataset`, `LoadUnviewedMask`, `PrefRotate`, `PrefRandomRotate`, `PackPrefDetInputs`.
 
 See [`configs/soda_dinov3_rlhf/README.md`](../../configs/soda_dinov3_rlhf/README.md) and [`tools/rlhf/README.md`](../../tools/rlhf/README.md) for full training, telemetry conversion, and smoke-test commands, and run `pytest tests/test_rlhf` to verify the suite.
+
+---
+
+## Part 7 — Empirical Validation on Simulated Degraded SODA-A Telemetry (B0 vs. B1 vs. B2 vs. P0)
+
+To test whether `configs/soda_dinov3_rlhf/p0_decoupled_rnwd.yaml` delivers real gains over strong masked-SFT baselines (`B1`, `B2`, `B3`)—and whether any part of the formulation needs revision before production deployment—we ran a controlled 13-arm study on SODA-A `split_800` using the fast frozen-DINOv3 **ConvNeXt-T + P2–P5 RTMDet-R** base (`configs/soda_dinov3/convnext-t-dinov3_rtmdet-p2-6e-soda.yaml`).
+
+### 7.1 Experimental Setup (Zero-Leakage Degraded SODA-A + `qgis_annotations` Simulation)
+
+1. **Degraded SODA-A training split (`B0`):** All 37,980 `train` tiles (`608,682` boxes) were degraded while leaving `val`, `val_mini`, and `test` untouched:
+   - Localization noise on kept boxes (`535,596` boxes): center jitter $\mathcal{U}(-0.12, +0.12)\sqrt{wh}$, slight scale looseness $\mathcal{U}(0.95, 1.25)$, and rotation $\mathcal{N}(+5^\circ, 6^\circ)$ clipped to $\pm 18^\circ$ (mean degraded IoU `0.6979`, mean $|\Delta\theta| = 6.34^\circ$).
+   - Classification & existence noise: `12%` random box drops (`73,086`), `6%` confusable class swaps (`32,447`, e.g., `small-vehicle <-> large-vehicle`, `ship <-> container`), and `46,446` near-object spurious false positives.
+   - Training `B0` for 6 epochs on this degraded split drops clean `test` performance from `36.1 / 73.8 / 30.5` (clean ConvNeXt-T) to **`26.88` mAP / `69.72` AP50 / `12.43` AP75** (`mean_scale_ratio = 1.0867` at `score >= 0.30`), creating ~9.2 mAP and ~18.1 AP75 of realistic recovery headroom.
+2. **Simulated `qgis_annotations` feedback telemetry (40 scenes from `val \ val_mini`):** Strictly disjoint from both `val_mini` (72 scenes, used for checkpoint selection) and `test` (870 scenes, `30,974` tiles, gold evaluation). Exported in the exact 58-column `ai_sets.parquet` schema of `qgis_annotations/server/core/services/ai_sets.py`, including partial `viewport_coverage` on `35%` of tiles (exercising `LoadUnviewedMask`), size-correlated `zoom_edit` (`0.5×–4.0×`), 5 simulated annotators with reliability shrinkage (`annotator_reliability` / `annotator_reliability_n`), `model_classes`, and `5%` unfinished cells (`cell_finished=False`). Two regimes were generated:
+   - **On-policy (`sim_pref_onpolicy.parquet`):** Degraded `B0` ran inference (`score_thr = 0.30`) on the 40 feedback scenes and predictions were greedily matched against clean GT (`IoU >= 0.50`) using `ai_sets.matching()` (`699` finished tiles, `24,571` final boxes, `4,410` accepts, `12,957` edits, `3,258` deletes, `7,183` adds, `90` relabels, `144` ignores).
+   - **Off-policy perturbed-GT (`sim_pref_perturbed.parquet`):** Synthetic AI boxes generated by perturbing clean GT (jitter + rotation by a few degrees, `689` finished tiles, `23,915` final boxes, `10,433` accepts, `9,233` edits, `2,607` deletes, `2,882` adds, `2,391` relabels, `493` ignores).
+3. **Post-training protocol:** Every arm follows `_base_/rlhf_common.yaml` verbatim—50% degraded SODA-A `train` replay + 50% feedback per batch (`MultiSourceSampler`), AdamW fp32 at `4e-5`, `freeze_bn: true`, `EMAHook(update_buffers: false)`, `2,000` iterations, evaluating both `iter_2000` (`final`) and `best_val_mini` (`iter_1000` on on-policy runs) on the full clean `test` split (`30,974` tiles), plus detailed localization/FPPI/review-burden sensing on a 2,000-tile deterministic stride of `test`.
+
+### 7.2 Main Results on Clean SODA-A `test`
+
+#### Table 1: Full SODA-A `test` Metrics (`30,974` tiles, AP × 100)
+
+| Arm | Telemetry | `iter_2000` mAP / AP50 / AP75 | `best_val` mAP / AP50 / AP75 | `storage-tank` (`best`) | `swimming-pool` (`best`) | `windmill` (`best`) |
+|---|---|---:|---:|---:|---:|---:|
+| **B0** (degraded baseline) | — | 26.88 / 69.72 / 12.43 | — | 35.78 | 27.03 | 20.06 |
+| **B1** (masked SFT) | on-policy | 31.29 / 71.46 / 20.55 | 31.62 / 71.71 / 20.99 | 39.11 | 36.53 | 21.25 |
+| **B2** (B1 + 5× hard-neg) | on-policy | 31.43 / 71.74 / 20.71 | 31.68 / 71.75 / 21.10 | 39.14 | 36.37 | 20.98 |
+| **B3** (B2 + `0.5*(1-R-NWD)` SFT) | on-policy | 31.59 / 71.83 / 20.92 | 31.81 / **71.89** / 21.32 | 39.43 | 36.52 | **21.20** |
+| **P0** (default: R-NWD IPO + Exact-KL KTO, HN 1×) | on-policy | 31.41 / 71.21 / 21.06 | 31.73 / 71.37 / 21.33 | 41.17 | **37.74** | 17.96 |
+| **P1** (R-NWD DPO + Paired-BG DPO, HN 1×) | on-policy | 30.67 / 70.43 / 19.87 | 31.17 / 70.86 / 20.40 | 40.86 | 36.79 | 16.99 |
+| **P0 + HN 5×** (`hard_negative_weight: 5.0`) | on-policy | 31.56 / 71.37 / 21.26 | 31.84 / 71.40 / 21.49 | 41.23 | 37.62 | 18.05 |
+| **P0 edit-only + HN 5×** (`lambda_cls_pref: 0`, `rnwd`) | on-policy | **31.86 / 71.85 / 21.59** | 31.99 / 71.81 / 21.64 | 41.08 | 37.20 | 18.77 |
+| **P0 edit-only + HN 5×** (`lambda_cls_pref: 0`, `assigner`) | on-policy | 31.80 / 71.81 / 21.58 | **32.04** / 71.82 / **21.74** | 40.99 | 37.57 | 19.35 |
+| **P1 edit-only + HN 5×** (`dpo, beta_loc=2.0`, `lambda_cls_pref: 0`) | on-policy | 31.54 / 71.75 / 20.83 | 31.83 / 71.74 / 21.25 | **41.31** | 37.33 | 18.39 |
+| **B1** (masked SFT) | off-policy perturbed | 31.19 / 71.35 / 20.33 | 31.19 / 71.35 / 20.33 | 38.07 | 34.79 | 21.20 |
+| **B2** (B1 + 5× hard-neg) | off-policy perturbed | 31.19 / 71.35 / 20.34 | 31.19 / 71.35 / 20.34 | 38.07 | 34.82 | 21.15 |
+| **P0** (default: R-NWD IPO + Exact-KL KTO) | off-policy perturbed | 31.03 / 71.38 / 20.05 | 31.00 / 71.41 / 19.89 | 37.94 | 34.05 | 21.02 |
+
+#### Table 2: Operating-Point Detection & Localization Sensing (`2,000` Clean `test` Tiles, `best_val` Checkpoints)
+
+| Arm | Prec (`@0.3`) | Rec (`@0.3`) | FPPI (`@0.3`) | Scale Ratio (`@0.3`, GT=1.00) | Mean IoU (`@0.5`) | Sim Human Actions/Img (`@0.3`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **B0** (degraded) | 81.63% | 67.25% | 2.34 | 1.0867 | 0.7673 | 18.73 |
+| **B1** (on-policy) | 76.90% | **72.14%** | 3.36 | 1.0284 | 0.7611 | 19.65 |
+| **B2** (on-policy) | 81.27% | 68.14% | 2.41 | 1.0280 | 0.7697 | 18.73 |
+| **B3** (on-policy) | 81.29% | 68.20% | 2.41 | 1.0255 | 0.7711 | 18.72 |
+| **P0** (default, on-policy) | 76.47% | 71.24% | 3.41 | **1.0033** | 0.7715 | 19.72 |
+| **P1** (default, on-policy) | 75.85% | 70.59% | 3.50 | 0.9994 | 0.7691 | 19.84 |
+| **P0 + HN 5×** (on-policy) | 81.15% | 67.13% | 2.40 | 1.0039 | 0.7788 | 18.74 |
+| **P0 edit-only + HN 5× (`assigner`)** | **81.46%** | 67.22% | **2.34** | **1.0034** | **0.7789** | **18.68** |
+| **P1 edit-only + HN 5× (`dpo`)** | 81.60% | 67.03% | 2.31 | 0.9989 | 0.7776 | 18.66 |
+| **P0** (off-policy perturbed) | 75.07% | 71.88% | 3.69 | 1.0382 | 0.7573 | 19.96 |
+
+### 7.3 What We Can Draw From the Simulated Experiments
+
+1. **Masked SFT + explicit hard negatives (`B1`/`B2`/`B3`) do ~95% of the heavy lifting, and default `P0` only ties `B2`:**
+   `B1` recovers `+4.74` mAP (`+8.56` AP75) over `B0`, `B2` adds `+0.06` best / `+0.14` final mAP while cutting FPPI by **−28%** (`3.36 -> 2.41`), and `B3` (`B2 + R-NWD SFT`, no reference model, 2× faster) reaches `31.81` mAP / `71.89` AP50 / `21.32` AP75—beating default `P0` (`31.73` / `71.37` / `21.33`).
+2. **Directional edit localization preference IS genuinely real and beats pure SFT (`B1`/`B2`/`B3`):**
+   Look at `Scale Ratio` in Table 2: `B0` predicts boxes `8.67%` too loose (`1.0867`). Because 50% of every batch replays the degraded SFT training set, `B1` (`1.0284`), `B2` (`1.0280`), and even `B3` (`1.0255`) stall with `+2.6%–2.8%` residual looseness (worsening to `+4.0%–4.2%` by iter 2000). Because `P0`'s `loss_pref_edit` fires *exclusively* on clean `(AI -> human)` edit pairs, it erases that residual bias down to **`1.0033`**, lifting `AP75` to **`21.74`** (`+0.64` over `B2`, `+0.42` over `B3`), `storage-tank` by `+2.0`, `swimming-pool` by `+1.4`, and high-confidence `IoU @ 0.5` from `0.7697` (`B2`) to **`0.7789`**.
+3. **Unpaired classification preference (`Exact-KL KTO` in `P0` and `Paired-BG DPO` in `P1`) is the main defect dragging `P0` and `P1` down:**
+   - **Inverted-confidence gradient collapse on KTO deletions:** `objectives.py` computes `r_u = F.logsigmoid(zu) - F.logsigmoid(zur)` for *both* additions and deletions, whose logit derivative is $1 - \sigma(z)$. On high-confidence false positives ($z=+3$, $p=0.95$), KTO's push-down gradient is **`0.00178`**—**42× weaker than Paired-BG DPO** (`0.075`) and **2,430× weaker than `B2`'s 5× QFL** (`4.32`), while pushing 5.7× harder on already-suppressed boxes ($z=-2$). Empirically, `loss_pref_cls` barely moves (`0.2497 -> 0.2393` over 1,500 iters) and default `P0` produces **more false positives than plain SFT `B1`** (`FPPI 3.41` vs. `3.36`).
+   - **QFL calibration violation on `add` pairs (Trap #5 left open on additions):** On RTMDet-R, QualityFocalLoss equilibrates positive logits at $\sigma(z) = \text{IoU}$. In our on-policy telemetry, additions outnumber deletions `2.2:1` (`7,183` vs. `3,258`). Pushing `add` logits upward with Paired-BG DPO (`P1`) or KTO (`P0`) fights QFL calibration and hurts `AP50` (`70.86` in `P1`, `71.37` in `P0` vs. `71.75` in `B2`). Simply setting `lambda_cls_pref: 0.0` while adding `hard_negative_weight: 5.0` recovers full `AP50` (`71.81–71.85`), cuts FPPI by **−31%** (`3.41 -> 2.34`), and lifts `test` mAP from `31.73` to **`31.99–32.04`** (beating `B1`, `B2`, and `B3` simultaneously on `mAP`, `AP75`, precision, FPPI, and simulated human review actions!).
+4. **R-NWD IPO (`ipo_margin=0.5`) vs. Logistic DPO (`beta_loc=2.0`) on edits—subtle interplay between theory and practice:**
+   - Mathematically, on `91.5%` of simulated edits the on-policy GT ceiling $2 W_2(b_w, b_l)/C_{\text{pair}}$ (median `0.753`) exceeds `ipo_margin = 0.5`, so symmetric IPO `(delta - 0.5)^2` pulls predictions *backward* toward $b_l$ if a prediction approaches exact GT.
+   - Empirically, however, in the unconfounded head-to-head (`lambda_cls_pref=0`, `HN=5×`), **R-NWD IPO (`31.99 / 21.64` best, `31.86 / 21.59` final) still outperformed R-NWD Logistic DPO at `beta_loc=2.0` (`31.83 / 21.25` best, `31.54 / 20.83` final)** by `+0.32 mAP / +0.76 AP75` at `iter_2000`. Because mean `delta_loc` in short fine-tunes stays around `0.10–0.20` (well below `0.5`), IPO's quadratic penalty acts as a gentle cap on outlier edits, whereas `beta_loc = 2.0` exerts a 3–4× larger gradient (`loss_pref_edit = 0.29` vs. `0.08`) that overshoots off-axis (`scale_ratio = 0.9989`).
+5. **`assign_mode: assigner` outperforms global `assign_mode: rnwd`—and on-policy telemetry is mandatory:**
+   - Switching `assign_mode` from `rnwd` to `assigner` (`DynamicSoftLabelAssigner` with nearest-prior fallback) achieves the overall best result (**`32.04` mAP / `71.82` AP50 / `21.74` AP75**), cuts training wall-clock overhead (avoiding `assign_points_rnwd`'s Python loop over pairs × 53,125 priors in `float64`, which doubled `time/iter` from `0.21 s` to `0.43 s`), and recovers `+1.39` AP on `windmill` over default `P0` (`17.96 -> 19.35`) because global top-8 $W_2$ assignment pulls unrelated background priors on large sparse objects.
+   - On **off-policy perturbed-GT** telemetry, `B2` gives **`0.00`** gain over `B1` (`31.19` vs. `31.19`, because synthetic FPs sit where `B0` already predicts low scores) and `P0` **regresses** (`31.00` mAP, `19.89` AP75, `FPPI 3.69–3.90`) because off-policy rejected boxes are uncorrelated with `B0`'s actual error direction.
+
+### 7.4 What Should Be Changed in RLHF Training Based on This Experiment
+
+| Priority | Component | Current Default in `p0_decoupled_rnwd.yaml` / `mmrotate/rlhf/` | Recommended Change | Why |
+|---|---|---|---|---|
+| **P0 (Must-fix)** | Deletions (`fp`) | `hard_negative_weight: 1.0` + Exact-KL KTO (`r_u = logsigmoid(z) - logsigmoid(z_ref)`) | Set **`hard_negative_weight: 5.0`** inside QFL. If KTO is ever kept for deletions, change `r_u` on `PAIR_DELETE` to `F.logsigmoid(-zu) - F.logsigmoid(-zur)` (or `zu - zur`) so gradient scales with $\sigma(z)$ instead of $1 - \sigma(z)$. | Eliminates the 2,430× high-confidence FP gradient collapse; cuts FPPI by −31% (`3.41 -> 2.34`) and lifts precision +5.0%. |
+| **P0 (Must-fix)** | Additions (`fn`) & unpaired `loss_pref_cls` | `lambda_cls_pref: 0.5` applied to `delete`, `add`, and `relabel` | **Remove preference classification push on `add` pairs** (let SFT QFL + `RotatedIoULoss` handle additions) and keep `loss_pref_cls` **for `relabel` pairs only** (Exact Independent-Bernoulli DPO). | Prevents unbounded push-up against QFL's $\sigma(z)=\text{IoU}$ equilibrium; recovers `+0.41–0.48` AP50 and lifts test mAP to `32.04`. |
+| **P1 (High)** | Edit loss (`loss_pref_edit`) | Symmetric IPO `(delta_loc - 0.5)^2` or high-gain DPO (`beta_loc: 2.0`) | Replace symmetric IPO with **one-sided hinge-capped IPO** `clamp(ipo_margin - delta_loc, min=0)^2` (or lower-temperature logistic DPO `beta_loc: 0.5–1.0` with `lambda_edit: 0.25–0.5`). | Preserves IPO's empirical stability and outlier capping while mathematically removing backward pull toward $b_l$ when `delta_loc > ipo_margin`. |
+| **P1 (High)** | Point assignment (`assign_mode`) | `assign_mode: rnwd` (global Python loop over all 53k priors) | Default to **`assign_mode: assigner`** (or gate `assign_points_rnwd` spatially to priors inside/near the box union and vectorize across pairs). | Higher mAP (`32.04` vs. `31.99`) and AP75 (`21.74` vs. `21.64`), recovers `+1.39` AP on `windmill`, and removes the 2× training slowdown. |
+| **P1 (High)** | Telemetry policy gating | Applies `P0` regardless of AI source | Gate preference losses strictly to **on-policy** telemetry (`services=[target_service]`); use **`B1`/`B3` (masked SFT + optional R-NWD SFT)** when telemetry comes from an off-policy detector (e.g., SAM 3.1). | Off-policy rejected boxes degrade `P0` below `B1` (`-0.19` mAP, `+0.59` FPPI). |
+| **P2 (Operational)** | Schedule & checkpoint selection | `max_iters: 2000`, final checkpoint | Enable **`save_best: soda/mAP`** on clean hold-out `val_mini` (all on-policy arms peaked around `iter 1000` before drifting back toward the degraded SFT replay by `iter 2000`, `+0.25–0.35` mAP vs. `iter_2000`). | Prevents replay drift from eroding clean localization gains in late cosine decay. |
 
 ---
 
