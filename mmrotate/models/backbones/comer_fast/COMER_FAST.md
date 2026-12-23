@@ -9,6 +9,11 @@ at the ViT's 1280 / 1152 channels. The **narrow adapter** (`adapter_dim`, [secti
 runs the whole CNN branch and the neck at 512 channels and makes the C-RADIOv4 step 1.9x faster than the CoMer
 low-memory config (1.6x faster than the full-width fast config).
 
+The **Triton configs** (`*-tov-exactvit-triton_*` for ViT-S, `*-narrow512-triton2_*` for SO400M) compute the same model
+faster: the ViT-S step takes 17 to 22% less time, and checkpoints load both ways. Timings on Ada and Blackwell, also
+against ConvNeXt-T RTMDet and Dynamic DETR, are in
+[`TRITON_KERNEL_ANALYSIS.md`, section 6](TRITON_KERNEL_ANALYSIS.md#6-second-round-ada-and-blackwell-vit-s-and-so400m).
+
 ## Result
 
 The target was a 10x faster training step. That is not reachable: the parts of the step that are not the
@@ -258,6 +263,21 @@ Speed of the proxy configs (one RTX 3090, 8 x 800², synthetic batches):
 | `tov-exactvit` (full width) | 0.746 | 1.53x | 21.2 | 18.0 |
 | `tov-exactvit-narrow192` | 0.568 | 2.02x | 13.9 | 7.1 |
 | `tov-exactvit-narrow128` | 0.500 | 2.29x | 11.4 | 4.5 |
+
+### Triton adapter on the full-width ViT-S
+
+`triton_adapter: true` ([TRITON_KERNEL_ANALYSIS.md](TRITON_KERNEL_ANALYSIS.md)) was built for the narrow C-RADIOv4
+adapter. It also runs on the full-width ViT-S CoMer (384 channels, 6 heads), with the same parameters and with outputs
+and gradients as close to fp32 as PyTorch's (`test_adapter_triton_full_width.py`). The gain there is small:
+
+| RTX 3090, 8 x 800², synthetic, lean Dynamic DETR config | s/step | peak GB |
+|---|---:|---:|
+| PyTorch adapter, `with_cp: false` | 0.760 | 21.9 |
+| `triton_adapter`, `with_cp: false` | 0.731 | 21.9 |
+| `triton_adapter`, `with_cp: true` | 0.773 | 15.2 |
+
+Config: `configs/dynamic_detr/vits-dinov3-comer-fast_dynamic-detr-noenc-lean-q1000-rio-6e-soda.yaml`. `triton_vit` does
+nothing on timm ViTs: it only replaces the C-RADIO `Block`.
 
 ### Recommendation
 

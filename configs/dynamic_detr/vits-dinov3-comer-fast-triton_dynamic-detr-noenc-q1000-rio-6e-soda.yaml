@@ -1,0 +1,18 @@
+# vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda.yaml with Triton kernels in the
+# adapter, the frozen DINOv3 blocks and the neck, and a grouped EMA update. Same
+# parameters, state-dict keys and maths: checkpoints load both ways.
+_base_: ./vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda.yaml
+
+model:
+  backbone:
+    triton_adapter: true
+    triton_vit_chain: true
+  neck: {type: TritonCSPNeXtPAFPN}
+
+# The EMA updates in grouped calls instead of a few per parameter.
+custom_hooks:
+  - type: EMAHook
+    ema_type: ForeachFrozenSharedExpMomentumEMA
+    momentum: 0.0002
+    update_buffers: true
+    priority: 49

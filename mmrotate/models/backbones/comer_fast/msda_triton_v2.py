@@ -10,11 +10,12 @@ Addresses the bottlenecks of ``cradiov4/msda_triton_fused.py`` at
   ``tl.static_range(L)`` and ``P``-wide tiles, removing the 25% ``BLOCK_LP=16``
   padding waste for ``L*P=12`` and lowering live register pressure.
 * **Density-aware backward dispatch:**
-  - Sparse calls (``N <= I // 2``, e.g. ``InjectorToV``) run a single-pass
-    fused atomic backward (1.43× faster than ``msda_triton_fused``, avoiding
-    ``torch.sort`` and 688k mostly-empty pixel CTAs) unless ``deterministic``
-    is requested.
-  - Dense calls (``CTI_toC`` / ``extra_CTI``, or ``deterministic=True``) store
+  - Sparse calls (``N <= I // 2``, e.g. ``InjectorToV``) on Turing / Ampere, and
+    narrow heads (``C <= 16``) on Ada / Blackwell, see
+    :func:`prefer_atomic_backward`, run a single-pass fused atomic backward
+    (avoiding ``torch.sort`` and 688k mostly-empty pixel CTAs) unless
+    ``deterministic`` is requested.
+  - The other calls, and all calls with ``deterministic=True``, store
     compact ``fp16`` corner weights (halving the 132 MB ``wts`` buffer) and run
     a ``2×2`` pixel-tiled zero-atomic value backward (4× fewer CTAs and 1.78×
     fewer ``out_grad`` gathers per pixel).
@@ -660,6 +661,19 @@ def msda_v2_fwd(
     return out
 
 
+def prefer_atomic_backward(device: torch.device, N: int, I: int, C: int) -> bool:  # noqa: E741
+    """Whether the atomic backward is faster than the sorted one for these shapes.
+
+    Atomic adds cost one per query, point and channel, the sorted path one sort
+    whatever the channels. Measured on Ada and Blackwell, the channels per head
+    decide: atomic wins at 16 even with ``N == I``, sorted wins at 32 and 64 even
+    with ``N < I / 5``. Older cards keep the rule chosen on an RTX 3090 at 16.
+    """
+    if torch.cuda.get_device_capability(device) >= (8, 9):
+        return C <= 16
+    return N <= I // 2
+
+
 def msda_v2_bwd(
     out_grad: Tensor,
     value: Tensor,
@@ -692,9 +706,7 @@ def msda_v2_bwd(
     def q_grid(meta: dict) -> tuple[int, int, int]:
         return triton.cdiv(N, meta['BLOCK_N']), B, H
 
-    # Sparse queries (e.g. InjectorToV where N=4096 vs I=21504): single-pass
-    # atomic backward skips sort & 688k empty CTAs (1.43x faster).
-    if not deterministic and N <= I // 2:
+    if not deterministic and prefer_atomic_backward(dev, N, I, C):
         grad_val_fp32 = torch.zeros(B, I, H, C, dtype=torch.float32, device=dev)
         _msda_v2_bwd_atomic_kernel[q_grid](
             grad_val_fp32, grad_off, grad_logits, out_grad, value, spatial_shapes,

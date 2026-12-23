@@ -1,0 +1,22 @@
+# vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda.yaml at RTMDet's size: 19.56 M
+# trainable parameters, against 19.73 M for RTMDet on the fast CoMer
+# (../comer_fast/vits-dinov3-comer-fast-tov-exactvit_rtmdet-p2-6e-soda.yaml) and 150.26 M for the
+# 6-stage model. Smaller: the neck (RTMDet's 128 channels), the queries (128 channels), the decoder
+# (3 stages, feed-forward 512) and the filters (32 x 32 on a region narrowed to 32 channels).
+# Matching, losses, denoising, data and schedule are unchanged.
+# The CoMer adapter runs on its fused Triton kernels (same parameters and results), and the
+# smaller model fits 24 GB at batch 8 without checkpointing.
+_base_: ./vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda.yaml
+
+model:
+  backbone: {triton_adapter: true, with_cp: false}
+  neck: {out_channels: 128}
+  bbox_head:
+    in_channels: 128
+    channels: 128
+    decoder:
+      type: LeanRiODynamicDecoder
+      num_layers: 3
+      feedforward_channels: 512
+      region_channels: 32
+      with_cp: false

@@ -51,6 +51,7 @@ try:
         cached_deform_inputs_only_one,
         enable_triton_adapter,
     )
+    from .vit_chain_triton import enable_vit_chain
     from .vit_triton import enable_triton_vit_blocks
 
     _HAS_TRITON = True
@@ -84,6 +85,9 @@ class CoMerFastMixin:
             injection reads ``adapter_dim``-wide values. The frozen ViT keeps
             its width. Needs ``tov_query='vit'`` on the stages with
             ``use_CTI_toV``.
+        triton_vit_chain: Run the frozen ViT blocks of a stage as one chain of
+            fused kernels (``vit_chain_triton.py``). C-RADIO and DINOv3 ViTs;
+            not used while the ViT is gradient-checkpointed.
         **kwargs: Arguments of the parent backbone.
     """
 
@@ -98,6 +102,7 @@ class CoMerFastMixin:
         adapter_dim: int | None = None,
         triton_adapter: bool = False,
         triton_vit: bool = False,
+        triton_vit_chain: bool = False,
         vit_cp_mode: str | None = None,
         msda_deterministic: bool = False,
         **kwargs: object,
@@ -149,9 +154,13 @@ class CoMerFastMixin:
             enable_triton_adapter(self.interactions, deterministic=msda_deterministic)
         if self.triton_vit:
             cp_mode = vit_cp_mode or ('all' if getattr(self.vit, 'with_cp', False) else 'none')
-            enable_triton_vit_blocks(self.vit, cp_mode=cp_mode)
+            swapped = enable_triton_vit_blocks(self.vit, cp_mode=cp_mode)
+            if not swapped:
+                raise ValueError('triton_vit found no C-RADIO block; use triton_vit_chain')
         elif vit_cp_mode is not None:
             raise ValueError('vit_cp_mode requires triton_vit=True')
+        if triton_vit_chain and _HAS_TRITON:
+            enable_vit_chain(self.vit)
 
     def _build_vit(self, vit_cfg: dict | None, with_cp: bool) -> nn.Module:
         vit = super()._build_vit(vit_cfg, with_cp)

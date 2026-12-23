@@ -7,7 +7,8 @@ This guide explains **how reinforcement learning (RL) and preference optimizatio
 ## TL;DR
 
 - **Strategic verdict:** When post-training a dense rotated detector from annotator edit telemetry (accepts, edits, deletions, additions, relabels), **most of the reliable accuracy gain comes from clean, exposure-masked supervised fine-tuning (SFT) on the final verified boxes paired with explicit on-policy hard negatives from deleted AI detections**. Offline preference optimization (DPO / IPO / KTO) belongs as a regularizing auxiliary objective evaluated on an **independently drawn, zero-prefill gold set** against strong masked-SFT + hard-negative baselines.
-- **Empirical validation & formulation updates (see [Part 7](#part-7--empirical-validation-on-simulated-degraded-soda-a-telemetry-b0-vs-b1-vs-b2-vs-p0)):** Controlled ConvNeXt-T RTMDet-R experiments on degraded SODA-A + simulated `qgis_annotations` telemetry confirm that masked SFT + 5× hard negatives (`B1`/`B2`) deliver ~95% of the recovery, while **default `P0` only ties `B2`** (`31.73` vs. `31.68` test mAP) because Exact-KL KTO suffers $(1-\sigma(z))$ gradient collapse on confident false positives (`FPPI 3.41` vs. `B2`'s `2.41`) and unpaired `add` pushing harms QFL `AP50`. Replacing unpaired `loss_pref_cls` with `hard_negative_weight: 5.0` and switching `assign_mode: assigner` lifts `P0` to **`32.04` mAP / `71.82` AP50 / `21.74` AP75** (`+0.36` mAP and `+0.64` AP75 over `B2`, `-31%` FPPI vs. default `P0`). Off-policy perturbed-GT telemetry degrades `P0` below `B1`, confirming on-policy telemetry is mandatory for preference losses.
+- **Empirical validation & formulation updates (see [Part 7](#part-7--empirical-validation-on-simulated-degraded-soda-a-and-ai-todv2-telemetry-b0-vs-b1-vs-b2-vs-p0)):** Controlled ConvNeXt-T RTMDet-R experiments on degraded SODA-A + simulated `qgis_annotations` telemetry confirm that masked SFT + 5× hard negatives (`B1`/`B2`) deliver ~95% of the recovery, while **default `P0` only ties `B2`** (`31.73` vs. `31.68` test mAP) because Exact-KL KTO suffers $(1-\sigma(z))$ gradient collapse on confident false positives (`FPPI 3.41` vs. `B2`'s `2.41`) and unpaired `add` pushing harms QFL `AP50`. Replacing unpaired `loss_pref_cls` with `hard_negative_weight: 5.0` and switching `assign_mode: assigner` lifts `P0` to **`32.04` mAP / `71.82` AP50 / `21.74` AP75** (`+0.36` mAP and `+0.64` AP75 over `B2`, `-31%` FPPI vs. default `P0`). Off-policy perturbed-GT telemetry degrades `P0` below `B1`, confirming on-policy telemetry is mandatory for preference losses.
+- **AI-TODv2 repeat: the preference gain does not transfer.** The same study on AI-TODv2 (median object ~12 px, three seeds for the key arms) confirms masked SFT + 5× hard negatives, but every preference arm loses to it. The SODA-A winner (`P0` edit-only + HN 5×, `assigner`) scores `16.50 ± 0.03` mAP against `17.22 ± 0.08` for `B3`. **Use `B2`/`B3` as the default**, and enable the edit preference only after it beats them on a clean hold-out, checked per object size ([7.3](#73-what-we-can-draw-from-the-simulated-experiments)).
 - **Why dense detection differs from LLM/VLM RL:** Published RL detection wins (Pinto et al. ICML 2023, Visual-RFT ICCV 2025, Falcon Perception-HD 2026) rely on *autoregressive, sampleable* policies and *online* set rewards. RTMDet-R is a *deterministic dense grid + NMS* trained on *offline* human edits. In this setting, RL reduces to **offline KL-regularized contextual-bandit preference learning** with a surrogate likelihood over frozen reference priors.
 - **Core architectural upgrade (Decoupled Zoom-Aware R-NWD + Exact-KL KTO):**
   1. **Localization energy (edits):** Replace coordinate-wise Gaussian + von Mises (which suffers from $\pi/2$ edge-swap artifacts, noisy near-square angles, and unbounded overshoot past the human box) with the **exact closed-form 2D rotated 2-Wasserstein metric ($W_2$)** scaled by a detached, box-adaptive, zoom-aware temperature $C_{\text{pair}}$. By the metric triangle inequality, its preference gradient drops to zero once a prediction crosses the human-edited box.
@@ -350,11 +351,11 @@ See [`configs/soda_dinov3_rlhf/README.md`](../../configs/soda_dinov3_rlhf/README
 
 ---
 
-## Part 7 — Empirical Validation on Simulated Degraded SODA-A Telemetry (B0 vs. B1 vs. B2 vs. P0)
+## Part 7 — Empirical Validation on Simulated Degraded SODA-A and AI-TODv2 Telemetry (B0 vs. B1 vs. B2 vs. P0)
 
-To test whether `configs/soda_dinov3_rlhf/p0_decoupled_rnwd.yaml` delivers real gains over strong masked-SFT baselines (`B1`, `B2`, `B3`)—and whether any part of the formulation needs revision before production deployment—we ran a controlled 13-arm study on SODA-A `split_800` using the fast frozen-DINOv3 **ConvNeXt-T + P2–P5 RTMDet-R** base (`configs/soda_dinov3/convnext-t-dinov3_rtmdet-p2-6e-soda.yaml`).
+To test whether `configs/soda_dinov3_rlhf/p0_decoupled_rnwd.yaml` delivers real gains over strong masked-SFT baselines (`B1`, `B2`, `B3`)—and whether any part of the formulation needs revision before production deployment—we ran a controlled 13-arm study on SODA-A `split_800`, then repeated it on AI-TODv2 (item 4 below), using the fast frozen-DINOv3 **ConvNeXt-T + P2–P5 RTMDet-R** base (`configs/soda_dinov3/convnext-t-dinov3_rtmdet-p2-6e-soda.yaml`).
 
-### 7.1 Experimental Setup (Zero-Leakage Degraded SODA-A + `qgis_annotations` Simulation)
+### 7.1 Experimental Setup (Degraded SODA-A / AI-TODv2 + `qgis_annotations` Simulation)
 
 1. **Degraded SODA-A training split (`B0`):** All 37,980 `train` tiles (`608,682` boxes) were degraded while leaving `val`, `val_mini`, and `test` untouched:
    - Localization noise on kept boxes (`535,596` boxes): center jitter $\mathcal{U}(-0.12, +0.12)\sqrt{wh}$, slight scale looseness $\mathcal{U}(0.95, 1.25)$, and rotation $\mathcal{N}(+5^\circ, 6^\circ)$ clipped to $\pm 18^\circ$ (mean degraded IoU `0.6979`, mean $|\Delta\theta| = 6.34^\circ$).
@@ -364,13 +365,20 @@ To test whether `configs/soda_dinov3_rlhf/p0_decoupled_rnwd.yaml` delivers real 
    - **On-policy (`sim_pref_onpolicy.parquet`):** Degraded `B0` ran inference (`score_thr = 0.30`) on the 40 feedback scenes and predictions were greedily matched against clean GT (`IoU >= 0.50`) using `ai_sets.matching()` (`699` finished tiles, `24,571` final boxes, `4,410` accepts, `12,957` edits, `3,258` deletes, `7,183` adds, `90` relabels, `144` ignores).
    - **Off-policy perturbed-GT (`sim_pref_perturbed.parquet`):** Synthetic AI boxes generated by perturbing clean GT (jitter + rotation by a few degrees, `689` finished tiles, `23,915` final boxes, `10,433` accepts, `9,233` edits, `2,607` deletes, `2,882` adds, `2,391` relabels, `493` ignores).
 3. **Post-training protocol:** Every arm follows `_base_/rlhf_common.yaml` verbatim—50% degraded SODA-A `train` replay + 50% feedback per batch (`MultiSourceSampler`), AdamW fp32 at `4e-5`, `freeze_bn: true`, `EMAHook(update_buffers: false)`, `2,000` iterations, evaluating both `iter_2000` (`final`) and `best_val_mini` (`iter_1000` on on-policy runs) on the full clean `test` split (`30,974` tiles), plus detailed localization/FPPI/review-burden sensing on a 2,000-tile deterministic stride of `test`.
+4. **AI-TODv2 repeat:** Same noise recipe, arm settings, and 2,000-iteration schedule, with these differences:
+   - **Base:** `configs/aitod_nwd/convnext-t-dinov3_rtmdet-p2-12e-aitod.yaml`. `B0` is trained for that config's 12 epochs (SODA-A used 6) on 11,214 degraded `train` tiles (`265,329` boxes kept, `36,165` dropped, `16,149` relabelled, `18,663` spurious; mean degraded IoU `0.7265`).
+   - **Splits:** The official `val` and `test` share source scenes (691 `val` scenes also appear in `test`). `val` was therefore split by scene into feedback (1,084 tiles) and `val_mini` (1,720 tiles), and every `test` tile from a feedback scene was removed. The remaining **`11,894` feedback-disjoint `test` tiles** give the main numbers; Table 3 adds the full official `test` (`14,018` tiles). Scenes shared between the official `train` and `test` were left alone and affect every arm equally.
+   - **Telemetry:** On-policy: `992` finished tiles, `24,534` final boxes, `3,659` accepts, `12,681` edits, `4,494` deletes, `8,184` adds, `44` relabels, `197` ignores. Off-policy: `988` finished tiles, `25,256` final boxes, `11,270` accepts, `9,528` edits, `3,638` deletes, `2,937` adds, `2,596` relabels, `670` ignores.
+   - **Seeds:** `B1`, `B2`, `B3`, `P0` and `P0` edit-only (`assigner`) use three post-training seeds, shown as mean ± half the range. All other arms use one seed. All arms share one `B0`, so the spread excludes `B0` training variance.
+   - **Artificial rotation:** AI-TODv2 labels are horizontal boxes, so the rotation noise is synthetic and `B0` hardly learned it (median angle error `~0.2°`). This repeat does not test angle correction, and with 44 relabels it does not test relabel pairs either.
 
-### 7.2 Main Results on Clean SODA-A `test`
+### 7.2 Main Results on Clean `test` Splits
 
-#### Table 1: Full SODA-A `test` Metrics (`30,974` tiles, AP × 100)
+#### Table 1: `test` Metrics (AP × 100)
 
 | Arm | Telemetry | `iter_2000` mAP / AP50 / AP75 | `best_val` mAP / AP50 / AP75 | `storage-tank` (`best`) | `swimming-pool` (`best`) | `windmill` (`best`) |
 |---|---|---:|---:|---:|---:|---:|
+| **SODA-A** (full `test`, `30,974` tiles) | | | | | | |
 | **B0** (degraded baseline) | — | 26.88 / 69.72 / 12.43 | — | 35.78 | 27.03 | 20.06 |
 | **B1** (masked SFT) | on-policy | 31.29 / 71.46 / 20.55 | 31.62 / 71.71 / 20.99 | 39.11 | 36.53 | 21.25 |
 | **B2** (B1 + 5× hard-neg) | on-policy | 31.43 / 71.74 / 20.71 | 31.68 / 71.75 / 21.10 | 39.14 | 36.37 | 20.98 |
@@ -384,11 +392,27 @@ To test whether `configs/soda_dinov3_rlhf/p0_decoupled_rnwd.yaml` delivers real 
 | **B1** (masked SFT) | off-policy perturbed | 31.19 / 71.35 / 20.33 | 31.19 / 71.35 / 20.33 | 38.07 | 34.79 | 21.20 |
 | **B2** (B1 + 5× hard-neg) | off-policy perturbed | 31.19 / 71.35 / 20.34 | 31.19 / 71.35 / 20.34 | 38.07 | 34.82 | 21.15 |
 | **P0** (default: R-NWD IPO + Exact-KL KTO) | off-policy perturbed | 31.03 / 71.38 / 20.05 | 31.00 / 71.41 / 19.89 | 37.94 | 34.05 | 21.02 |
+| **AI-TODv2** (feedback-disjoint `test`, `11,894` tiles) | | | | | | |
+| Clean-label reference (no degradation) | — | 18.61 / 44.81 / 12.11 | — | 35.44 | 13.26 | 1.77 |
+| **B0** (degraded baseline) | — | 14.72 / 40.43 / 6.15 | — | 27.30 | 11.32 | 0.70 |
+| **B1** (masked SFT), 3 seeds | on-policy | 17.17 ± 0.12 / 42.60 ± 0.27 / 10.21 ± 0.14 | 17.12 ± 0.06 / 42.60 ± 0.23 / 10.18 ± 0.12 | 33.43 ± 0.23 | 12.78 ± 0.15 | 0.82 ± 0.11 |
+| **B2** (B1 + 5× hard-neg), 3 seeds | on-policy | 17.20 ± 0.08 / 42.65 ± 0.09 / 10.34 ± 0.10 | 17.19 ± 0.08 / 42.68 ± 0.14 / 10.32 ± 0.10 | 33.40 ± 0.12 | 12.86 ± 0.08 | 0.91 ± 0.09 |
+| **B3** (B2 + `0.5*(1-R-NWD)` SFT), 3 seeds | on-policy | 17.22 ± 0.08 / 42.67 ± 0.14 / 10.35 ± 0.02 | 17.22 ± 0.08 / 42.67 ± 0.14 / 10.35 ± 0.02 | 33.41 ± 0.16 | 12.88 ± 0.07 | 0.98 ± 0.15 |
+| **P0** (default), 3 seeds | on-policy | 16.31 ± 0.04 / 41.98 ± 0.04 / 9.23 ± 0.14 | 16.25 ± 0.07 / 41.95 ± 0.04 / 9.15 ± 0.13 | 32.69 ± 0.06 | 12.28 ± 0.19 | 0.88 ± 0.14 |
+| **P1** (default) | on-policy | 15.98 / 41.74 / 8.95 | 15.98 / 41.74 / 8.95 | 32.27 | 12.38 | 0.69 |
+| **P0 + HN 5×** | on-policy | 16.34 / 41.90 / 9.51 | 16.34 / 41.90 / 9.51 | 32.69 | 12.28 | 0.76 |
+| **P0 edit-only + HN 5×** (`rnwd`) | on-policy | 16.37 / 41.77 / 9.65 | 16.37 / 41.77 / 9.65 | 32.68 | 12.37 | 0.77 |
+| **P0 edit-only + HN 5×** (`assigner`), 3 seeds | on-policy | 16.50 ± 0.02 / 41.93 ± 0.16 / 9.74 ± 0.10 | 16.50 ± 0.03 / 41.96 ± 0.12 / 9.72 ± 0.06 | 32.87 ± 0.33 | 12.62 ± 0.29 | 1.00 ± 0.17 |
+| **P1 edit-only + HN 5×** (`dpo`, `beta_loc=2.0`) | on-policy | 16.13 / 41.65 / 9.19 | 16.08 / 41.52 / 9.20 | 32.51 | 12.10 | 0.81 |
+| **B1** (masked SFT) | off-policy perturbed | 16.77 / 42.11 / 9.71 | 16.77 / 42.11 / 9.71 | 31.59 | 11.85 | 0.72 |
+| **B2** (B1 + 5× hard-neg) | off-policy perturbed | 16.79 / 42.06 / 9.74 | 16.79 / 42.06 / 9.74 | 31.68 | 11.73 | 0.77 |
+| **P0** (default) | off-policy perturbed | 16.57 / 41.93 / 9.70 | 16.55 / 41.88 / 9.66 | 32.12 | 11.53 | 1.09 |
 
-#### Table 2: Operating-Point Detection & Localization Sensing (`2,000` Clean `test` Tiles, `best_val` Checkpoints)
+#### Table 2: Operating-Point Detection & Localization Sensing (Clean `test` Tiles, `best_val` Checkpoints)
 
 | Arm | Prec (`@0.3`) | Rec (`@0.3`) | FPPI (`@0.3`) | Scale Ratio (`@0.3`, GT=1.00) | Mean IoU (`@0.5`) | Sim Human Actions/Img (`@0.3`) |
 |---|---:|---:|---:|---:|---:|---:|
+| **SODA-A** (`2,000` `test` tiles) | | | | | | |
 | **B0** (degraded) | 81.63% | 67.25% | 2.34 | 1.0867 | 0.7673 | 18.73 |
 | **B1** (on-policy) | 76.90% | **72.14%** | 3.36 | 1.0284 | 0.7611 | 19.65 |
 | **B2** (on-policy) | 81.27% | 68.14% | 2.41 | 1.0280 | 0.7697 | 18.73 |
@@ -399,8 +423,45 @@ To test whether `configs/soda_dinov3_rlhf/p0_decoupled_rnwd.yaml` delivers real 
 | **P0 edit-only + HN 5× (`assigner`)** | **81.46%** | 67.22% | **2.34** | **1.0034** | **0.7789** | **18.68** |
 | **P1 edit-only + HN 5× (`dpo`)** | 81.60% | 67.03% | 2.31 | 0.9989 | 0.7776 | 18.66 |
 | **P0** (off-policy perturbed) | 75.07% | 71.88% | 3.69 | 1.0382 | 0.7573 | 19.96 |
+| **AI-TODv2** (`2,379` feedback-disjoint `test` tiles) | | | | | | |
+| **B0** (degraded baseline) | 74.89% | 60.20% | 4.39 | 1.0916 | 0.7447 | 26.08 |
+| **B1** (masked SFT), 3 seeds, on-policy | 73.56% ± 0.44 | 63.95% ± 0.26 | 5.01 ± 0.13 | 1.0391 ± 0.0023 | 0.7623 ± 0.0017 | 26.62 ± 0.14 |
+| **B2** (B1 + 5× hard-neg), 3 seeds, on-policy | 78.16% ± 0.38 | 60.06% ± 0.25 | 3.66 ± 0.10 | 1.0387 ± 0.0018 | 0.7731 ± 0.0023 | 25.28 ± 0.10 |
+| **B3** (B2 + `0.5*(1-R-NWD)` SFT), 3 seeds, on-policy | 78.10% ± 0.56 | 60.26% ± 0.49 | 3.68 ± 0.15 | 1.0364 ± 0.0019 | 0.7737 ± 0.0025 | 25.30 ± 0.15 |
+| **P0** (default), 3 seeds, on-policy | 74.12% ± 0.57 | 63.11% ± 0.34 | 4.80 ± 0.17 | 1.0089 ± 0.0012 | 0.7708 ± 0.0012 | 26.45 ± 0.18 |
+| **P1** (default), on-policy | 73.86% | 62.74% | 4.84 | 1.0048 | 0.7573 | 26.50 |
+| **P0 + HN 5×**, on-policy | 78.57% | 58.62% | 3.48 | 1.0076 | 0.7844 | 25.12 |
+| **P0 edit-only + HN 5×** (`rnwd`), on-policy | 78.54% | 58.72% | 3.49 | 1.0086 | 0.7902 | 25.14 |
+| **P0 edit-only + HN 5×** (`assigner`), 3 seeds, on-policy | 78.28% ± 0.98 | 59.40% ± 1.07 | 3.59 ± 0.27 | 1.0067 ± 0.0020 | 0.7827 ± 0.0087 | 25.23 ± 0.27 |
+| **P1 edit-only + HN 5×** (`dpo`, `beta_loc=2.0`), on-policy | 77.41% | 59.86% | 3.81 | 1.0067 | 0.7768 | 25.46 |
+| **B1** (masked SFT), off-policy perturbed | 73.44% | 64.06% | 5.05 | 1.0403 | 0.7569 | 26.67 |
+| **B2** (B1 + 5× hard-neg), off-policy perturbed | 73.52% | 63.98% | 5.02 | 1.0399 | 0.7572 | 26.64 |
+| **P0** (default), off-policy perturbed | 71.43% | 64.91% | 5.66 | 1.0332 | 0.7483 | 27.29 |
+
+#### Table 3: AI-TODv2 AP by Object Size, `vehicle` AP, and Full Official `test` (`best_val` Checkpoints)
+
+Size bins are the AI-TOD ones: very tiny (up to 8 px), tiny (8–16), small (16–32), medium (32–64). All columns except the last use the feedback-disjoint tiles.
+
+| Arm | AP very tiny | AP tiny | AP small | AP medium | `vehicle` | Full `test` mAP (`14,018` tiles) |
+|---|---:|---:|---:|---:|---:|---:|
+| Clean-label reference | 5.55 | 17.87 | 22.58 | 34.52 | 25.53 | 18.75 |
+| **B0** (degraded baseline) | 3.76 | 14.65 | 17.63 | 26.07 | 21.14 | 14.69 |
+| **B1** (masked SFT), 3 seeds, on-policy | 4.88 ± 0.10 | 16.79 ± 0.07 | 20.50 ± 0.06 | 30.87 ± 0.25 | 23.89 ± 0.08 | 17.08 ± 0.07 |
+| **B2** (B1 + 5× hard-neg), 3 seeds, on-policy | 4.91 ± 0.12 | 16.92 ± 0.03 | 20.60 ± 0.11 | 30.87 ± 0.47 | 24.02 ± 0.08 | 17.17 ± 0.08 |
+| **B3** (B2 + `0.5*(1-R-NWD)` SFT), 3 seeds, on-policy | 4.96 ± 0.20 | 16.93 ± 0.06 | 20.61 ± 0.10 | 31.12 ± 0.10 | 24.09 ± 0.08 | 17.20 ± 0.09 |
+| **P0** (default), 3 seeds, on-policy | 4.77 ± 0.22 | 15.68 ± 0.02 | 19.58 ± 0.21 | 30.34 ± 0.41 | 22.74 ± 0.03 | 16.27 ± 0.07 |
+| **P1** (default), on-policy | 4.53 | 15.32 | 19.32 | 30.12 | 22.07 | 16.00 |
+| **P0 + HN 5×**, on-policy | 4.72 | 15.72 | 19.82 | 30.39 | 22.90 | 16.37 |
+| **P0 edit-only + HN 5×** (`rnwd`), on-policy | 4.62 | 15.77 | 19.89 | 30.74 | 23.02 | 16.40 |
+| **P0 edit-only + HN 5×** (`assigner`), 3 seeds, on-policy | 4.53 ± 0.23 | 15.88 ± 0.12 | 20.02 ± 0.05 | 30.63 ± 0.42 | 23.19 ± 0.12 | 16.52 ± 0.04 |
+| **P1 edit-only + HN 5×** (`dpo`, `beta_loc=2.0`), on-policy | 4.33 | 15.46 | 19.50 | 30.18 | 22.49 | 16.09 |
+| **B1** (masked SFT), off-policy perturbed | 4.46 | 16.45 | 20.31 | 30.82 | 23.94 | 16.73 |
+| **B2** (B1 + 5× hard-neg), off-policy perturbed | 4.39 | 16.52 | 20.27 | 30.79 | 23.97 | 16.75 |
+| **P0** (default), off-policy perturbed | 4.43 | 16.28 | 19.91 | 30.05 | 23.78 | 16.54 |
 
 ### 7.3 What We Can Draw From the Simulated Experiments
+
+#### SODA-A findings (one seed)
 
 1. **Masked SFT + explicit hard negatives (`B1`/`B2`/`B3`) do ~95% of the heavy lifting, and default `P0` only ties `B2`:**
    `B1` recovers `+4.74` mAP (`+8.56` AP75) over `B0`, `B2` adds `+0.06` best / `+0.14` final mAP while cutting FPPI by **−28%** (`3.36 -> 2.41`), and `B3` (`B2 + R-NWD SFT`, no reference model, 2× faster) reaches `31.81` mAP / `71.89` AP50 / `21.32` AP75—beating default `P0` (`31.73` / `71.37` / `21.33`).
@@ -416,16 +477,47 @@ To test whether `configs/soda_dinov3_rlhf/p0_decoupled_rnwd.yaml` delivers real 
    - Switching `assign_mode` from `rnwd` to `assigner` (`DynamicSoftLabelAssigner` with nearest-prior fallback) achieves the overall best result (**`32.04` mAP / `71.82` AP50 / `21.74` AP75**), cuts training wall-clock overhead (avoiding `assign_points_rnwd`'s Python loop over pairs × 53,125 priors in `float64`, which doubled `time/iter` from `0.21 s` to `0.43 s`), and recovers `+1.39` AP on `windmill` over default `P0` (`17.96 -> 19.35`) because global top-8 $W_2$ assignment pulls unrelated background priors on large sparse objects.
    - On **off-policy perturbed-GT** telemetry, `B2` gives **`0.00`** gain over `B1` (`31.19` vs. `31.19`, because synthetic FPs sit where `B0` already predicts low scores) and `P0` **regresses** (`31.00` mAP, `19.89` AP75, `FPPI 3.69–3.90`) because off-policy rejected boxes are uncorrelated with `B0`'s actual error direction.
 
+#### Do they hold on AI-TODv2?
+
+A gap under about `0.3` mAP, or within the seed spread, counts as a tie. Values are `best_val` on the feedback-disjoint tiles.
+
+| SODA-A finding | AI-TODv2 | Evidence |
+|---|---|---|
+| Masked SFT (`B1`–`B3`) does most of the work | **Confirmed** | All three beat every on-policy preference arm. `B3` recovers `64%` of the mAP lost to degradation (`14.72 -> 17.22`, clean `18.61`). |
+| 5× hard negatives cut FPPI by 28% (`B2` vs. `B1`) | **Confirmed** | `5.01 -> 3.66` (−27%), with similar cuts on all three seeds; mAP is tied and recall drops by 3.9 points. |
+| `B3` beats `B2` | **Tied** | `17.22` vs. `17.19` mAP. |
+| Default `P0` ties `B2` | **Not confirmed: `P0` is worse** | `16.25` vs. `17.19` mAP, and lower on all three seeds (−0.85 to −1.00). |
+| `P0` edit-only + HN 5× beats `B1`/`B2`/`B3` | **Reversed** | `16.50` vs. `17.22` mAP and `9.72` vs. `10.35` AP75 for `B3`, and lower on all three seeds (−0.67 to −0.77 mAP). |
+| Dropping `loss_pref_cls` and adding HN 5× improves `P0` | **FPPI and AP75 confirmed** | FPPI `4.80 -> 3.59` and AP75 `9.15 -> 9.72`. mAP gains only `0.24` (a tie, though positive on every seed) and AP50 does not move. With HN 5× already on, dropping `loss_pref_cls` changes nothing (`16.37` vs. `16.34`, one seed). |
+| R-NWD IPO beats logistic DPO on edits | **Tied, same direction** | `16.37` vs. `16.08` mAP, `9.65` vs. `9.20` AP75 (one seed). |
+| `assigner` beats `rnwd` | **Tied** | `16.46` vs. `16.37` mAP on the same seed. |
+| Hard negatives add nothing off-policy | **Confirmed** | `16.79` vs. `16.77` mAP, FPPI `5.02` vs. `5.05` (one seed). |
+| Off-policy `P0` falls below `B1` | **FPPI confirmed, mAP tied** | FPPI `5.66` vs. `5.05`; mAP `16.55` vs. `16.77` (one seed). On-policy telemetry does not rescue `P0` here: it trails `B1` by `0.87` mAP on-policy. |
+| Best checkpoint is near iteration 1000 | **Not confirmed** | On `val_mini`, 15 of 22 runs peak at iteration 2000 and 7 at 1500. |
+
+**Why the edit preference hurts here.** `B0`'s size error depends on object size, but the edit loss shrinks boxes of every size by about 2–3%. The table shows matched detections at `score >= 0.30` (every fourth feedback-disjoint tile, `iter_2000`, three-seed means for `B3` and `P0`):
+
+| GT size | `B0` scale ratio | `B3` scale ratio | `P0` edit-only (`assigner`) scale ratio | `B3` mean IoU | `P0` edit-only mean IoU |
+|---|---:|---:|---:|---:|---:|
+| < 8 px | 1.226 | 1.215 | 1.190 | 0.624 | 0.626 |
+| 8–16 px | 1.097 | 1.042 | 1.012 | 0.708 | 0.704 |
+| 16–32 px | 1.008 | 0.944 | 0.923 | 0.727 | 0.716 |
+| ≥ 32 px | 1.066 | 0.988 | 0.968 | 0.786 | 0.783 |
+
+- **A mean scale ratio near 1 can mislead.** `P0` edit-only has a near-perfect average in Table 2 (`1.0067`) because boxes that are too large (< 8 px) cancel boxes that are too small (≥ 16 px). Read this metric per size bin. The SODA-A scale ratios above were not split by size.
+- **Shrinkage is probably not the whole cause.** At 8–16 px, `P0` has a better scale ratio but slightly lower IoU. We did not isolate the rest.
+
 ### 7.4 What Should Be Changed in RLHF Training Based on This Experiment
 
-| Priority | Component | Current Default in `p0_decoupled_rnwd.yaml` / `mmrotate/rlhf/` | Recommended Change | Why |
-|---|---|---|---|---|
-| **P0 (Must-fix)** | Deletions (`fp`) | `hard_negative_weight: 1.0` + Exact-KL KTO (`r_u = logsigmoid(z) - logsigmoid(z_ref)`) | Set **`hard_negative_weight: 5.0`** inside QFL. If KTO is ever kept for deletions, change `r_u` on `PAIR_DELETE` to `F.logsigmoid(-zu) - F.logsigmoid(-zur)` (or `zu - zur`) so gradient scales with $\sigma(z)$ instead of $1 - \sigma(z)$. | Eliminates the 2,430× high-confidence FP gradient collapse; cuts FPPI by −31% (`3.41 -> 2.34`) and lifts precision +5.0%. |
-| **P0 (Must-fix)** | Additions (`fn`) & unpaired `loss_pref_cls` | `lambda_cls_pref: 0.5` applied to `delete`, `add`, and `relabel` | **Remove preference classification push on `add` pairs** (let SFT QFL + `RotatedIoULoss` handle additions) and keep `loss_pref_cls` **for `relabel` pairs only** (Exact Independent-Bernoulli DPO). | Prevents unbounded push-up against QFL's $\sigma(z)=\text{IoU}$ equilibrium; recovers `+0.41–0.48` AP50 and lifts test mAP to `32.04`. |
-| **P1 (High)** | Edit loss (`loss_pref_edit`) | Symmetric IPO `(delta_loc - 0.5)^2` or high-gain DPO (`beta_loc: 2.0`) | Replace symmetric IPO with **one-sided hinge-capped IPO** `clamp(ipo_margin - delta_loc, min=0)^2` (or lower-temperature logistic DPO `beta_loc: 0.5–1.0` with `lambda_edit: 0.25–0.5`). | Preserves IPO's empirical stability and outlier capping while mathematically removing backward pull toward $b_l$ when `delta_loc > ipo_margin`. |
-| **P1 (High)** | Point assignment (`assign_mode`) | `assign_mode: rnwd` (global Python loop over all 53k priors) | Default to **`assign_mode: assigner`** (or gate `assign_points_rnwd` spatially to priors inside/near the box union and vectorize across pairs). | Higher mAP (`32.04` vs. `31.99`) and AP75 (`21.74` vs. `21.64`), recovers `+1.39` AP on `windmill`, and removes the 2× training slowdown. |
-| **P1 (High)** | Telemetry policy gating | Applies `P0` regardless of AI source | Gate preference losses strictly to **on-policy** telemetry (`services=[target_service]`); use **`B1`/`B3` (masked SFT + optional R-NWD SFT)** when telemetry comes from an off-policy detector (e.g., SAM 3.1). | Off-policy rejected boxes degrade `P0` below `B1` (`-0.19` mAP, `+0.59` FPPI). |
-| **P2 (Operational)** | Schedule & checkpoint selection | `max_iters: 2000`, final checkpoint | Enable **`save_best: soda/mAP`** on clean hold-out `val_mini` (all on-policy arms peaked around `iter 1000` before drifting back toward the degraded SFT replay by `iter 2000`, `+0.25–0.35` mAP vs. `iter_2000`). | Prevents replay drift from eroding clean localization gains in late cosine decay. |
+| Priority | Component | Current Default in `p0_decoupled_rnwd.yaml` / `mmrotate/rlhf/` | Recommended Change | Why | AI-TODv2 Check |
+|---|---|---|---|---|---|
+| **P0 (Must-fix)** | Preference losses as a whole | `objective: decoupled` with `lambda_edit: 0.5` | **Start from `B2`/`B3` (`objective: none`, `hard_negative_weight: 5.0`).** Turn on the edit-only preference only if it beats `B3` on a clean hold-out, with scale ratio and IoU checked per object-size bin. | The gain is dataset-dependent: `+0.23` mAP over `B3` on SODA-A (one seed), `−0.72` on AI-TODv2 (three seeds). | **Reversed** from SODA-A. |
+| **P0 (Must-fix)** | Deletions (`fp`) | `hard_negative_weight: 1.0` + Exact-KL KTO (`r_u = logsigmoid(z) - logsigmoid(z_ref)`) | Set **`hard_negative_weight: 5.0`** inside QFL. If KTO is ever kept for deletions, change `r_u` on `PAIR_DELETE` to `F.logsigmoid(-zu) - F.logsigmoid(-zur)` (or `zu - zur`) so gradient scales with $\sigma(z)$ instead of $1 - \sigma(z)$. | Eliminates the 2,430× high-confidence FP gradient collapse; cuts FPPI by −31% (`3.41 -> 2.34`) and lifts precision +5.0%. | **Confirmed:** FPPI −27% (`B2` vs. `B1`). |
+| **P0 (Must-fix)** | Additions (`fn`) & unpaired `loss_pref_cls` | `lambda_cls_pref: 0.5` applied to `delete`, `add`, and `relabel` | **Remove preference classification push on `add` pairs** (let SFT QFL + `RotatedIoULoss` handle additions) and keep `loss_pref_cls` **for `relabel` pairs only** (Exact Independent-Bernoulli DPO). | Prevents unbounded push-up against QFL's $\sigma(z)=\text{IoU}$ equilibrium; recovers `+0.41–0.48` AP50 and lifts test mAP to `32.04`. | **Partly:** harmless to remove, but no AP50 gain once HN 5× is on. |
+| **P1 (High)** | Edit loss (`loss_pref_edit`) | Symmetric IPO `(delta_loc - 0.5)^2` or high-gain DPO (`beta_loc: 2.0`) | Replace symmetric IPO with **one-sided hinge-capped IPO** `clamp(ipo_margin - delta_loc, min=0)^2` (or lower-temperature logistic DPO `beta_loc: 0.5–1.0` with `lambda_edit: 0.25–0.5`). | Preserves IPO's empirical stability and outlier capping while mathematically removing backward pull toward $b_l$ when `delta_loc > ipo_margin`. | **Edit loss hurts** in every on-policy variant tried. The one-sided hinge is untested on both datasets. |
+| **P1 (High)** | Point assignment (`assign_mode`) | `assign_mode: rnwd` (global Python loop over all 53k priors) | Default to **`assign_mode: assigner`** (or gate `assign_points_rnwd` spatially to priors inside/near the box union and vectorize across pairs). | Higher mAP (`32.04` vs. `31.99`) and AP75 (`21.74` vs. `21.64`), recovers `+1.39` AP on `windmill`, and removes the 2× training slowdown. | **Tied** on accuracy (one seed). |
+| **P1 (High)** | Telemetry policy gating | Applies `P0` regardless of AI source | Gate preference losses strictly to **on-policy** telemetry (`services=[target_service]`); use **`B1`/`B3` (masked SFT + optional R-NWD SFT)** when telemetry comes from an off-policy detector (e.g., SAM 3.1). | Off-policy rejected boxes degrade `P0` below `B1` (`-0.19` mAP, `+0.59` FPPI). | **Partly:** off-policy `P0` still raises FPPI, but on-policy `P0` also loses to `B1`. |
+| **P2 (Operational)** | Schedule & checkpoint selection | `max_iters: 2000`, final checkpoint | Enable **`save_best: soda/mAP`** on clean hold-out `val_mini` (all on-policy arms peaked around `iter 1000` before drifting back toward the degraded SFT replay by `iter 2000`, `+0.25–0.35` mAP vs. `iter_2000`). | Prevents replay drift from eroding clean localization gains in late cosine decay. | **Keep `save_best`**, but the peak was at 1500–2000, so do not hard-code an early stop at 1000. |
 
 ---
 

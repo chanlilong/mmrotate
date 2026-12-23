@@ -1,0 +1,17 @@
+# vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda.yaml with a decoder as large as Dynamic DETR's
+# (../dynamic_detr/vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda.yaml): 130.7 M
+# parameters against 130.4 M, both with 6 layers. The two runs compare deformable attention with
+# rotated RoI pooling and per-query filters at equal size.
+# Larger: the queries and the decoder (1024 channels instead of 256, 16 heads instead of 8,
+# feed-forward 4608 instead of 1024) and the depth (6 layers instead of 3). The neck keeps its 256
+# channels; the head's input projection widens them. Matching, losses, denoising, data and
+# schedule are unchanged.
+# The CoMer adapter runs on its fused Triton kernels (same parameters and results). Without
+# checkpointing, batch 8 takes about 48 GB, so it needs a card with more than that.
+_base_: ./vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda.yaml
+
+model:
+  backbone: {triton_adapter: true, with_cp: false}
+  bbox_head:
+    channels: 1024
+    decoder: {num_layers: 6, num_heads: 16, feedforward_channels: 4608}

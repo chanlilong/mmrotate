@@ -113,7 +113,7 @@ class _DynamicConv(Function):
 
         # The filters' gradient in blocks of rows: the weight's gradient of a block needs all
         # queries but no other block, so nothing is added up in low precision.
-        grad_query = torch.zeros((Q, C), dtype=torch.float32, device=device)
+        grad_query = torch.zeros(query.shape, dtype=torch.float32, device=device)
         grad_weight, grad_bias = torch.empty_like(weight), torch.empty_like(bias)
         rows = C
         while rows > 16 and CHUNK_BYTES > 0 and Q * rows * C * dtype.itemsize > CHUNK_BYTES:
@@ -149,8 +149,8 @@ def dynamic_conv_triton(
 
     Args:
         bins: ``[Q, P, C]`` on a CUDA device; ``C`` is a power of two of at least 32.
-        query: ``[Q, C]``.
-        filter_weight: ``[C * C, C]``, weight of the linear layer that makes the filters.
+        query: ``[Q, K]``; the width ``K`` may differ from ``C``.
+        filter_weight: ``[C * C, K]``, weight of the linear layer that makes the filters.
         filter_bias: ``[C * C]``.
         norm_weight: ``[C]``, weight of the LayerNorm.
         norm_bias: ``[C]``.
@@ -168,7 +168,7 @@ def dynamic_conv_triton(
     Q, _, C = bins.shape
     if not supports_channels(C):
         raise ValueError(f'the channels must be a power of two of at least 32, got {C}')
-    if query.shape != (Q, C) or filter_weight.shape != (C * C, C):
+    if query.dim() != 2 or len(query) != Q or filter_weight.shape != (C * C, query.size(1)):
         raise ValueError(
             f'query {tuple(query.shape)} and filter weight {tuple(filter_weight.shape)} '
             f'do not fit bins {tuple(bins.shape)}'
