@@ -207,6 +207,12 @@ this model). It scores 37.0, below both RiO-DETRv2 and RTMDet (38.1) on the same
 depth were cut together, so which of them matters most is not known; see
 [the SODA-A README](../soda_dinov3/README.md#at-rtmdets-parameter-count-the-lead-is-gone).
 
+**Nor is the gain specific to the crops and filters.** RiO-DETRv2 with a decoder of the same size
+([`rio-detrv2-wide-l6`](../rio_detr/vits-dinov3-comer-fast_rio-detrv2-wide-l6-q1000-6e-soda.yaml), 131 M) scores 40.4 / 37.4,
+level with this model; see
+[the comparison](../soda_dinov3/README.md#rio-detrv2-at-dynamic-detrs-size-a-tie). For RiO-DETRv2 the width is what matters: 6
+layers at the original 256 channels score only 37.8 / 34.2.
+
 Most of the refinement happens early. Reading the trained model out after each stage gives:
 
 | After stage | 0 (starting boxes) | 1 | 2 | 3 | 4 | 5 | 6 |
@@ -215,7 +221,7 @@ Most of the refinement happens early. Reading the trained model out after each s
 | AP75 | 20.7 | 30.9 | 36.0 | 37.2 | 37.6 | 37.7 | 37.5 |
 
 AP75 rises most, so the stages mainly tighten boxes that were already roughly right. All results are from one seed; the
-full tables are in the [SODA-A README](../soda_dinov3/README.md#dynamic-detr-decoder-the-best-run-so-far).
+full tables are in the [SODA-A README](../soda_dinov3/README.md#dynamic-detr-decoder).
 
 ## Variant: RoPE in the self-attention (not trained yet)
 

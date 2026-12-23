@@ -1,0 +1,12 @@
+# vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda.yaml with 6 decoder layers instead of 3: 8.3 M
+# decoder parameters. Between it and the 130.7 M decoder of
+# vits-dinov3-comer-fast_rio-detrv2-wide-l6-q1000-6e-soda.yaml (also 6 layers, 1024 channels), it
+# separates what the depth adds from what the width adds. Nothing else changes.
+# The CoMer adapter runs on its fused Triton kernels without checkpointing, as in the wide run
+# (same parameters and results).
+_base_: ./vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda.yaml
+
+model:
+  backbone: {triton_adapter: true, with_cp: false}
+  bbox_head:
+    decoder: {num_layers: 6}
