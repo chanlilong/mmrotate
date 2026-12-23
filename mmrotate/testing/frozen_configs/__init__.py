@@ -118,7 +118,6 @@ SNAPSHOTS: tuple[str, ...] = (
         'dynamic_detr',
         'vits-dinov3-comer-fast_dynamic-detr-noenc-lean-q1000-rio-6e-soda.yaml',
         'vits-dinov3-comer-fast-triton_dynamic-detr-noenc-q1000-rio-6e-soda.yaml',
-        'vits-dinov3-comer-fast_dynamic-detr-noenc-lean-q1000-rio-6e-soda.yaml',
         'vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda.yaml',
         'vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-rope-6e-soda.yaml',
         'vits-dinov3-comer-fast_dynamic-detr-q1000-nwd-dsl-rka-mink3-6e-soda.yaml',
