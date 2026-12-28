@@ -15,6 +15,7 @@ from mmrotate.testing.frozen_configs import frozen_config
 from mmrotate.utils import register_all_modules
 
 CONFIG = 'rio_detr/vits-dinov3-comer-fast_rio-detrv2-wide-l6-q1000-6e-soda.yaml'
+DEEP = 'rio_detr/vits-dinov3-comer-fast_rio-detrv2-l6-q1000-6e-soda.yaml'
 BASE = 'rio_detr/vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda.yaml'
 DYNAMIC = 'dynamic_detr/vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda.yaml'
 STRIDES = (4, 8, 16, 32)
@@ -74,3 +75,15 @@ def test_config_keeps_training_and_matching() -> None:
         head.pop('channels')
     assert a == b
     assert wide.model.test_cfg == base.model.test_cfg
+
+
+def test_deep_config_only_adds_layers() -> None:
+    deep, base = frozen_config(DEEP), frozen_config(BASE)
+    assert deep.optim_wrapper == base.optim_wrapper
+    a, b = deep.model.to_dict(), base.model.to_dict()
+    assert a['bbox_head']['decoder'].pop('num_layers') == 6
+    assert b['bbox_head']['decoder'].pop('num_layers') == 3
+    for model in (a, b):  # how the adapter is computed, not what
+        model['backbone'].pop('triton_adapter', None)
+        model['backbone'].pop('with_cp')
+    assert a == b

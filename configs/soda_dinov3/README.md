@@ -31,18 +31,24 @@ in `work_dirs/soda_dinov3/false_alarms.md` and `fppi_recall.png`.
 | Fast CoMer | 38.1 | 77.0 | 32.9 | 12.8 | 29.0 | 48.0 | 40.6 | – | – | 39.1 |
 | Fast CoMer + RiO-DETRv2 (NMS-free) | 37.5 | 73.3 | 33.9 | 13.1 | 29.9 | 46.9 | 40.5 | 37.3 | 34.5 | 37.6 |
 | Fast CoMer + RiO-DETRv2, NMS 0.1 added | 38.6 | 76.8 | 34.0 | 13.5 | 30.5 | 48.5 | 42.0 | 37.8 | 37.5 | – |
-| **Fast CoMer + Dynamic DETR decoder (NMS-free)** | **40.3** | 77.3 | **37.4** | 14.3 | 31.7 | 50.0 | 43.9 | **38.0** | 37.6 | **40.8** |
-| Fast CoMer + Dynamic DETR decoder, NMS 0.1 added | **40.4** | **78.3** | 37.3 | **14.6** | **31.9** | **50.1** | **44.1** | **38.0** | **39.7** | – |
+| Fast CoMer + 6-layer RiO-DETRv2 (NMS-free) | 37.8 | 73.6 | 34.2 | 13.5 | 29.9 | 46.9 | 40.6 | 36.3 | 35.7 | 38.1 |
+| Fast CoMer + 6-layer RiO-DETRv2, NMS 0.1 added | 38.5 | 76.2 | 34.2 | 13.8 | 30.5 | 48.0 | 41.8 | 36.7 | 38.3 | – |
+| **Fast CoMer + large RiO-DETRv2 (NMS-free)** | **40.4** | 77.9 | **37.4** | 14.8 | **32.1** | 50.0 | 43.4 | 37.9 | 39.2 | **40.8** |
+| Fast CoMer + large RiO-DETRv2, NMS 0.1 added | **40.5** | **78.8** | 37.0 | **15.0** | **32.1** | **50.2** | 43.4 | 37.8 | **40.9** | – |
+| **Fast CoMer + Dynamic DETR decoder (NMS-free)** | 40.3 | 77.3 | **37.4** | 14.3 | 31.7 | 50.0 | 43.9 | **38.0** | 37.6 | **40.8** |
+| Fast CoMer + Dynamic DETR decoder, NMS 0.1 added | 40.4 | 78.3 | 37.3 | 14.6 | 31.9 | 50.1 | **44.1** | **38.0** | 39.7 | – |
 | Fast CoMer + lean Dynamic DETR decoder (NMS-free) | 37.0 | 74.4 | 31.8 | 12.5 | 29.1 | 46.6 | 39.9 | 36.7 | 31.3 | 37.1 |
 | Fast CoMer + lean Dynamic DETR decoder, NMS 0.1 added | 37.4 | 76.0 | 31.7 | 12.8 | 29.3 | 47.2 | 40.8 | 36.8 | 34.7 | – |
 
-The last seven rows use the faster CoMer recipe
+The last eleven rows use the faster CoMer recipe
 ([`tov-exactvit`](../../mmrotate/models/backbones/comer_fast/COMER_FAST.md)), so the baseline for the two
 query-based detectors is the Fast CoMer row (RTMDet with DSL). They have no `nms_pre` cap, and their neck has 256
 channels against RTMDet's 128, except in the lean run, which also has 128. See
 [RiO-DETRv2](#rio-detrv2-a-query-based-detector-on-the-same-backbone),
-[Dynamic DETR](#dynamic-detr-decoder-the-best-run-so-far) and
-[the lean version](#at-rtmdets-parameter-count-the-lead-is-gone).
+[Dynamic DETR](#dynamic-detr-decoder),
+[its lean version](#at-rtmdets-parameter-count-the-lead-is-gone),
+[the large RiO-DETRv2](#rio-detrv2-at-dynamic-detrs-size-a-tie) and
+[the 6-layer RiO-DETRv2](#six-layers-at-256-channels-depth-alone-adds-almost-nothing).
 
 - **H1 (CoMer > ViTDet): yes, by a wide margin.** +20.9 mAP, and eS goes from 1.2 to 13.4. LoRA closes most of
   ViTDet's gap (33.7) but not all of it.
@@ -106,7 +112,7 @@ setting, to the saved test predictions of the same checkpoint (`tools/dynamic_de
 - **Training length:** val_mini mAP per epoch was 19.6 / 28.6 / 34.0 / 35.9 / 37.1 / 37.6. Its authors train for
   72–160 epochs, so it may gain more from a longer schedule than RTMDet does; not tested.
 
-### Dynamic DETR decoder: the best run so far
+### Dynamic DETR decoder
 
 The RiO-DETRv2 run with one change: its 3-layer deformable-attention decoder is replaced by Dynamic DETR's 6-stage
 decoder, in which every query pools a rotated 7×7 region and filters it with its own weights. Starting boxes, matching,
@@ -115,8 +121,9 @@ raised the training step from 1.35 s to 2.44 s; that version was stopped in its 
 unknown.
 Config: `configs/dynamic_detr/vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda.yaml`. One seed.
 
-- **Best mAP here: 40.3**, +2.7 over RiO-DETRv2 and +2.2 over RTMDet on the same backbone recipe. It is ahead of both
-  in every size bin. The best RTMDet runs reach 38.5 with dense-safe settings.
+- **40.3 mAP**, +2.7 over RiO-DETRv2-M and +2.2 over RTMDet on the same backbone recipe. It is ahead of both
+  in every size bin. Only [a RiO-DETRv2 of the same size](#rio-detrv2-at-dynamic-detrs-size-a-tie) matches it. The best
+  RTMDet runs reach 38.5 with dense-safe settings.
 - **The gain is in tight boxes.** AP75 is 37.4, against 33.9 for RiO-DETRv2 and 32.9 for RTMDet. AP50 (77.3) is level
   with RTMDet's (77.0). Large vehicles gain 3.1 AP over RiO-DETRv2.
 - **It does not need NMS for AP, but NMS cuts false alarms.** 16.5% of its false positives at best F1 are duplicates,
@@ -197,6 +204,69 @@ What came out:
 - **Training length:** val_mini mAP per epoch was 19.6 / 28.0 / 33.3 / 35.8 / 36.7 / 37.1, still rising slowly at the end.
 - **Cost:** 0.72 s per training step and 3.6 h for 6 epochs with validation, against 6.3 h for the large model. A test batch
   of 8 patches takes 0.48 s against 0.71 s.
+
+#### RiO-DETRv2 at Dynamic DETR's size: a tie
+
+The other direction: RiO-DETRv2 with a decoder as large as Dynamic DETR's. It has 6 layers instead of 3, 1024 channels
+instead of 256, 16 attention heads instead of 8 and feed-forward layers of 4608 instead of 1024. Neck, matching, losses,
+denoising, queries, data and schedule are unchanged. One seed.
+Config: `configs/rio_detr/vits-dinov3-comer-fast_rio-detrv2-wide-l6-q1000-6e-soda.yaml`.
+
+| | RiO-DETRv2-M | large RiO-DETRv2 | Dynamic DETR |
+|---|---:|---:|---:|
+| decoder parameters | 4.3 M | 130.7 M | 130.4 M |
+| trained in total | 24.2 M | 155.1 M | 150.3 M |
+| test mAP / AP75, NMS-free | 37.5 / 33.9 | **40.4** / 37.4 | 40.3 / 37.4 |
+| test mAP / AP75, NMS 0.1 added | 38.6 / 34.0 | **40.5** / 37.0 | 40.4 / 37.3 |
+| duplicates among false positives | 35% | 13.7% | 16.5% |
+| FPPI at 70% recall, NMS-free / with NMS | 3.00 / 1.81 | 2.37 / 1.99 | 2.28 / 1.84 |
+| val_mini mAP per epoch | 19.6 / 28.6 / 34.0 / 35.9 / 37.1 / 37.6 | 23.9 / 29.7 / 35.4 / 38.4 / 40.6 / 40.8 | 23.1 / 31.2 / 36.9 / 39.3 / 40.6 / 40.8 |
+| training step / peak memory, batch 8, RTX PRO 6000 | – | 0.70 s / 45 GB | 0.70 s / 21 GB (checkpointed) |
+
+- **At equal size the two decoders tie.** The 0.1 mAP between them is no more than the seed noise of the RTMDet
+  runs. AP75 is the same, so there is no sign that rotated regions with per-query filters give tighter boxes than
+  deformable attention of the same size. The size of the decoder is enough to explain Dynamic DETR's lead over
+  RiO-DETRv2-M.
+- **Size also removes most duplicates:** 13.7% of the false positives, against 35% for RiO-DETRv2-M. NMS adds only 0.1 mAP
+  (+1.1 for RiO-DETRv2-M) and costs 0.4 AP75, but it adds 1.7 large-vehicle AP and still cuts false alarms.
+- **It is the best run on large vehicles** (39.2, or 40.9 with NMS), 1.2–1.6 AP above Dynamic DETR.
+- **It is weaker in the densest patches.** From 500 objects per patch it finds 77.5%, against 81–82% for RiO-DETRv2-M and
+  Dynamic DETR ([table](#why-dcfl-misses-objects-crowded-patches)). The cause is not known.
+- **This run alone does not show whether depth or width helped**, because both grew at once. The
+  [next section](#six-layers-at-256-channels-depth-alone-adds-almost-nothing) separates them.
+- **Cost:** 3.1 h for 6 epochs with validation on an RTX PRO 6000 (the RiO-DETRv2-M and Dynamic DETR runs were timed on an
+  RTX 3090). Batch 8 does not fit a 48 GB card without checkpointing.
+- **Prediction made before the run:** about 38.5 mAP (37.8–39.3), with a 1 in 5 chance of 40, because the rotated regions
+  were expected to keep Dynamic DETR ahead at AP75. ❌ Wrong on both.
+
+#### Six layers at 256 channels: depth alone adds almost nothing
+
+RiO-DETRv2-M with 6 decoder layers instead of 3 and nothing else changed. It sits between RiO-DETRv2-M and the large
+version, so it splits the large version's gain into depth and width. One seed.
+Config: `configs/rio_detr/vits-dinov3-comer-fast_rio-detrv2-l6-q1000-6e-soda.yaml`.
+
+| | RiO-DETRv2-M | 6-layer RiO-DETRv2 | large RiO-DETRv2 |
+|---|---:|---:|---:|
+| decoder layers / channels | 3 / 256 | 6 / 256 | 6 / 1024 |
+| decoder parameters | 4.3 M | 8.3 M | 130.7 M |
+| test mAP / AP75, NMS-free | 37.5 / 33.9 | 37.8 / 34.2 | **40.4 / 37.4** |
+| test mAP / AP75, NMS 0.1 added | 38.6 / 34.0 | 38.5 / 34.2 | **40.5 / 37.0** |
+| small-vehicle / large-vehicle AP, NMS-free | 37.3 / 34.5 | 36.3 / 35.7 | **37.9 / 39.2** |
+| duplicates among false positives | 35% | 28% | 13.7% |
+| FPPI at 70% recall, NMS-free / with NMS | 3.00 / 1.81 | 3.43 / 2.28 | 2.37 / 1.99 |
+| val_mini mAP per epoch | 19.6 / 28.6 / 34.0 / 35.9 / 37.1 / 37.6 | 22.8 / 29.8 / 33.5 / 36.6 / 37.4 / 38.1 | 23.9 / 29.7 / 35.4 / 38.4 / 40.6 / 40.8 |
+
+- **Three more layers add about 0.3 mAP, and nothing once NMS is on both** (38.5 against 38.6). With one seed each, that
+  is too small to call a gain.
+- **The large version's gain needs the wider decoder.** At 6 layers, going from 256 to 1024 channels (with more heads and
+  larger feed-forward layers) adds 2.6 mAP and 3.2 AP75. Not tested: whether 3 wide layers would do as well, and which of
+  channels, heads and feed-forward size matters.
+- **More layers made false alarms worse:** 3.43 per patch at 70% recall against 3.00, and 2.28 against 1.81 with NMS. Fewer
+  of them are duplicates. Small vehicles lose 1.0 AP and large vehicles gain 1.2.
+- **The early lead did not last.** It was 3.2 mAP ahead of RiO-DETRv2-M on val_mini after epoch 1 and 0.5 after epoch 6.
+- **Cost:** 0.63 s per training step, 34 GB peak and 3.0 h for 6 epochs with validation, on an RTX 6000 Ada at batch 8.
+- **Prediction made before the run:** about 38.3 mAP (37.8–39.0), with a 1 in 10 chance of 40. ✅ In the range, but at its
+  very bottom: the extra layers did less than expected.
 
 ### Why the NWD assigners don't beat DSL
 
@@ -283,8 +353,12 @@ patch, over all 30,974 test patches, 16,310 of them without objects.
 | CoMer + DCFL | 75.3 | 58.8 | 1.13 | 4.06 | – | 83.3 / 65.9 | 78 |
 | ViTDet + LoRA | 79.4 | 59.6 | 1.03 | 2.67 | – | 83.1 / 68.9 | 63 |
 | Fast CoMer | – | – | – | 1.50 | – | – | – |
-| Fast CoMer + RiO-DETRv2 (NMS-free) | **91.1** | 55.7 | 1.39 | 3.00 | 7.50 | 77.6 / 71.9 | 52 (+ 35 duplicates) |
+| Fast CoMer + RiO-DETRv2 (NMS-free) | 91.1 | 55.7 | 1.39 | 3.00 | 7.50 | 77.6 / 71.9 | 52 (+ 35 duplicates) |
 | Fast CoMer + RiO-DETRv2, NMS 0.1 added | 88.1 | 61.6 | 0.90 | 1.81 | 4.34 | 80.7 / **76.6** | 83 |
+| Fast CoMer + 6-layer RiO-DETRv2 (NMS-free) | **91.4** | 54.2 | 1.54 | 3.43 | 9.00 | 77.4 / 70.0 | 58 (+ 28 duplicates) |
+| Fast CoMer + 6-layer RiO-DETRv2, NMS 0.1 added | 88.5 | 58.8 | 1.09 | 2.28 | 5.70 | 79.4 / 74.2 | 84 |
+| Fast CoMer + large RiO-DETRv2 (NMS-free) | 91.2 | 59.8 | 1.02 | 2.37 | 6.77 | 81.4 / 71.6 | 69 (+ 14 duplicates) |
+| Fast CoMer + large RiO-DETRv2, NMS 0.1 added | 88.4 | 61.8 | 0.87 | 1.99 | 5.52 | 81.6 / 73.7 | 82 |
 | Fast CoMer + Dynamic DETR decoder (NMS-free) | 91.0 | 60.7 | 0.94 | 2.28 | 6.70 | 81.7 / 71.8 | 66 (+ 17 duplicates) |
 | Fast CoMer + Dynamic DETR decoder, NMS 0.1 added | 88.6 | 62.9 | 0.79 | 1.84 | 5.08 | 82.5 / 73.8 | 81 |
 | Fast CoMer + lean Dynamic DETR decoder (NMS-free) | 90.1 | 57.4 | 1.21 | 2.69 | 7.23 | 78.5 / 72.4 | 57 (+ 26 duplicates) |
@@ -298,11 +372,16 @@ CoMer run.
 - **RiO-DETRv2 makes more false alarms than the DSL runs on CoMer at 60–70% recall:** 3.00 per patch at 70% recall
   without NMS and 1.81 with it, against 1.38–1.50. At 80% recall, with NMS, it catches up (4.34 against 4.05–4.54).
   On patches without objects it makes 0.59 (NMS-free) or 0.93 (with NMS) false positives at its best-F1 threshold.
-- **The Dynamic DETR decoder has the best mAP but not the fewest false alarms.** Without NMS it makes 2.28 per patch at
-  70% recall, fewer than RiO-DETRv2 (3.00) but about 50% more than the DSL runs on CoMer. NMS brings it to 1.84, level
+- **The Dynamic DETR decoder has a far better mAP than RTMDet but not fewer false alarms.** Without NMS it makes
+  2.28 per patch at 70% recall, fewer than RiO-DETRv2 (3.00) but about 50% more than the DSL runs on CoMer. NMS brings it to 1.84, level
   with RiO-DETRv2 + NMS (1.81), and at 80% recall it is worse than that run (5.08 against 4.34). Its mAP lead comes from
   tighter boxes, which this table, at IoU 0.5, does not reward. On patches without objects it makes 0.65 (NMS-free) or
   0.79 (with NMS) false positives at its best-F1 threshold.
+- **The large RiO-DETRv2 is close to Dynamic DETR here too**, slightly behind: 2.37 false positives per patch at 70% recall
+  without NMS and 1.99 with it, against 2.28 and 1.84. On patches without objects it makes 0.79 (NMS-free) or 0.97 (with
+  NMS) at its best-F1 threshold.
+- **The 6-layer RiO-DETRv2 makes the most false alarms of the query-based runs:** 3.43 per patch at 70% recall without NMS
+  and 2.28 with it. On patches without objects it makes 0.78 (NMS-free) or 1.11 (with NMS) at its best-F1 threshold.
 - **Most false alarms of the RTMDet runs are background:** 70–78% are detections with IoU < 0.1 to every
   object. Localisation errors (same class, IoU 0.1–0.5) are 11–16%, and class confusion 7–15% (worst for ConvNeXt-T
   and NWD-RKA). There are no duplicates, because NMS at IoU 0.1 removes them.
@@ -320,16 +399,19 @@ CoMer run.
 
 Recall over all detections (score ≥ 0.05), by number of objects in the test patch:
 
-| objects / patch | patches | CoMer | NWD-DSL-RKA | CoMer + DCFL | ConvNeXt-T + DCFL | RiO-DETRv2 | RiO-DETRv2 + NMS | Dynamic DETR | Dynamic DETR + NMS | lean Dynamic DETR | lean + NMS | DCFL detections / patch |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1–49 | 12,422 | 89.2 | 89.6 | 89.5 | 90.3 | 94.1 | 91.3 | 93.9 | 91.5 | 92.7 | 90.0 | 51 |
-| 50–199 | 1,670 | 87.4 | 87.6 | 86.3 | 86.4 | 93.9 | 90.0 | 93.6 | 90.7 | 91.8 | 88.4 | 207 |
-| 200–499 | 455 | 85.9 | 86.3 | 71.8 | 71.6 | 92.0 | 88.6 | 92.2 | 89.7 | 90.4 | 87.3 | 304 |
-| ≥ 500 | 117 | 80.9 | 81.8 | **44.6** | **37.6** | 81.5 | 80.5 | 81.2 | 80.0 | 83.4 | 82.2 | 460 (CoMer: 781) |
+| objects / patch | patches | CoMer | NWD-DSL-RKA | CoMer + DCFL | ConvNeXt-T + DCFL | RiO-DETRv2 | RiO-DETRv2 + NMS | 6-layer RiO-DETRv2 | 6-layer RiO-DETRv2 + NMS | large RiO-DETRv2 | large RiO-DETRv2 + NMS | Dynamic DETR | Dynamic DETR + NMS | lean Dynamic DETR | lean + NMS | DCFL detections / patch |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1–49 | 12,422 | 89.2 | 89.6 | 89.5 | 90.3 | 94.1 | 91.3 | 94.6 | 91.4 | 95.1 | 92.1 | 93.9 | 91.5 | 92.7 | 90.0 | 51 |
+| 50–199 | 1,670 | 87.4 | 87.6 | 86.3 | 86.4 | 93.9 | 90.0 | 93.9 | 90.5 | 94.4 | 91.4 | 93.6 | 90.7 | 91.8 | 88.4 | 207 |
+| 200–499 | 455 | 85.9 | 86.3 | 71.8 | 71.6 | 92.0 | 88.6 | 92.1 | 89.1 | 92.4 | 89.9 | 92.2 | 89.7 | 90.4 | 87.3 | 304 |
+| ≥ 500 | 117 | 80.9 | 81.8 | **44.6** | **37.6** | 81.5 | 80.5 | 81.2 | 80.2 | 77.5 | 76.7 | 81.2 | 80.0 | 83.4 | 82.2 | 460 (CoMer: 781) |
 
 The Dynamic DETR decoder finds almost the same share as RiO-DETRv2 in every bucket, with slightly fewer boxes (229 and
 797 per patch in the first two). Both share the limit of 1,000 queries, which caps them in the densest patches. The lean
-version finds 1–2 points less, except in the densest patches, where it finds 2 points more.
+version finds 1–2 points less, except in the densest patches, where it finds 2 points more. The large RiO-DETRv2 finds the
+most below 500 objects per patch, and 4 points less than Dynamic DETR above that. The 6-layer
+version stays within half a point of RiO-DETRv2 in every bucket, so the large version's loss there comes with its width, not its
+depth.
 
 RiO-DETRv2 (on Fast CoMer) finds more objects than RTMDet in all but the densest patches, but outputs far more boxes:
 262 per patch in the 1–49 bucket and 826 in the 50–199 bucket. With NMS its recall is still up to
@@ -587,6 +669,8 @@ Everything except the feature extractor:
 | `vits-dinov3-comer_rtmdet-p2-dcfl-6e-soda.yaml` | as CoMer | as CoMer, with DCFL: `RotatedRTMDetSepBNDCFLHead` (dilated conv + DCNv2 tower, DCN-shifted priors) and `C2FAssigner` (GJSD top-16, quality top-12, DGMM constraint; see `configs/dcfl/`) |
 | `convnext-t-dinov3_rtmdet-p2-dcfl-6e-soda.yaml` | as ConvNeXt-T | as ConvNeXt-T, with the same DCFL head and assigner as the CoMer DCFL run: DCFL on the CNN reference |
 | `../rio_detr/vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda.yaml` | DINOv3 ViT-S/16 (21.6M) | Fast CoMer (`tov-exactvit`), CSPNeXt-PAFPN at 256 channels, and the RiO-DETRv2-M head (`RotatedRiODETRHead`, 3 decoder layers, 1,000 queries) instead of RTMDet |
+| `../rio_detr/vits-dinov3-comer-fast_rio-detrv2-l6-q1000-6e-soda.yaml` | DINOv3 ViT-S/16 (21.6M) | as the RiO-DETRv2 run, with 6 decoder layers instead of 3 |
+| `../rio_detr/vits-dinov3-comer-fast_rio-detrv2-wide-l6-q1000-6e-soda.yaml` | DINOv3 ViT-S/16 (21.6M) | as the RiO-DETRv2 run, with a decoder of Dynamic DETR's size: 6 layers, 1024 channels, 16 heads, feed-forward 4608 |
 | `../dynamic_detr/vits-dinov3-comer-fast_dynamic-detr-noenc-q1000-rio-6e-soda.yaml` | DINOv3 ViT-S/16 (21.6M) | as the RiO-DETRv2 run, with Dynamic DETR's decoder (`RiODynamicDecoder`: 6 stages, rotated RoI pooling, one filter per query) |
 | `../dynamic_detr/vits-dinov3-comer-fast_dynamic-detr-noenc-lean-q1000-rio-6e-soda.yaml` | DINOv3 ViT-S/16 (21.6M) | as the Dynamic DETR run, cut to RTMDet's parameter count: 128 channels, and `LeanRiODynamicDecoder` with 3 stages and 32 × 32 filters |
 

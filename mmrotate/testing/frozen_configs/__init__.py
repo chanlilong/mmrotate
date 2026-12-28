@@ -125,6 +125,7 @@ SNAPSHOTS: tuple[str, ...] = (
     ),
     *_folder(
         'rio_detr',
+        'vits-dinov3-comer-fast_rio-detrv2-l6-q1000-6e-soda.yaml',
         'vits-dinov3-comer-fast_rio-detrv2-m-q1000-6e-soda.yaml',
         'vits-dinov3-comer-fast_rio-detrv2-wide-l6-q1000-6e-soda.yaml',
     ),
