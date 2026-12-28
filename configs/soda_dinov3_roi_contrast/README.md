@@ -177,6 +177,23 @@ channels-last feature maps, which timm ConvNeXt produces. Call `.contiguous()` f
 package uses its own op on the GPU (`mmrotate/models/layers/rroi_align_triton/`), which is not
 affected.
 
+## Several GPUs and small batches
+
+Training on several GPUs (DDP) is supported, also when a GPU gets a batch without boxes. The losses
+compare boxes, and by default only those on the same GPU. With 2 images per GPU that is few: on
+DOTA tiles about 13 objects in the median batch, and 5 or fewer in one batch out of four. The
+memory of earlier batches (`embed_head.memory`) helps, but only after its first 1000 iterations.
+
+```yaml
+model:
+  embed_head:
+    loss: {gather: true}   # also compare with the boxes of the other GPUs (default: false)
+```
+
+The boxes of the other GPUs count from the first iteration on, and are stored in the memory too.
+They carry no gradient, so this costs almost no GPU memory. Gradient accumulation does not help
+here: it adds no boxes to compare with. The effect on accuracy has not been measured.
+
 ## Code and tests
 
 - `mmrotate/roi_contrast/`: the package. No upstream file is changed.

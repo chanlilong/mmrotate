@@ -22,8 +22,10 @@ import zlib
 from collections.abc import Sequence
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from mmdet.structures import SampleList
+from mmengine.dist import get_rank, get_world_size
 from mmengine.model import BaseModule
 from mmengine.structures import InstanceData
 from torch import Tensor, nn
@@ -74,6 +76,39 @@ def tap_levels(detector: nn.Module, feats: Sequence[Tensor], source: str) -> lis
     return out
 
 
+def rank_counts(*counts: int, device: torch.device) -> list[list[int]]:
+    """``counts`` of every process, by rank (one row without a process group)."""
+    if get_world_size() == 1:
+        return [list(counts)]
+    mine = torch.tensor(counts, dtype=torch.long, device=device)
+    everyone = [torch.empty_like(mine) for _ in range(get_world_size())]
+    dist.all_gather(everyone, mine)
+    return torch.stack(everyone).tolist()
+
+
+@torch.no_grad()
+def gather_from_others(z: Tensor, labels: Tensor, counts: Sequence[int]) -> tuple[Tensor, Tensor]:
+    """Embeddings ``[M, d]`` and classes ``[M]`` of the other processes, detached.
+
+    ``counts`` are the rows of every process (:func:`rank_counts`). Every process has to
+    call this, also one without rows.
+    """
+    most = max(counts)
+    if len(counts) == 1 or most == 0:
+        return z.new_zeros(0, z.shape[1]), labels.new_zeros(0)
+    padded_z, padded_labels = z.new_zeros(most, z.shape[1]), labels.new_full((most,), -1)
+    padded_z[: len(z)], padded_labels[: len(z)] = z, labels
+    all_z = [torch.empty_like(padded_z) for _ in counts]
+    all_labels = [torch.empty_like(padded_labels) for _ in counts]
+    dist.all_gather(all_z, padded_z)
+    dist.all_gather(all_labels, padded_labels)
+    others = [r for r in range(len(counts)) if r != get_rank()]
+    return (
+        torch.cat([all_z[r][: counts[r]] for r in others]),
+        torch.cat([all_labels[r][: counts[r]] for r in others]),
+    )
+
+
 @MODELS.register_module()
 class RoIEmbedHead(BaseModule):
     """Dense embedding of a single-stage detector, trained with SupCon + SSL on its boxes.
@@ -106,6 +141,9 @@ class RoIEmbedHead(BaseModule):
             part in the self-supervised term, like unlabelled objects).
             ``background_weight`` scales the background negatives in both terms (see
             :mod:`.losses`); it only matters with ``sampling.background``.
+            ``gather`` (default False) compares with the boxes of the other GPUs as well:
+            they join the memory's embeddings, from the first iteration on and without a
+            gradient, and are stored in the memory. For small batches per GPU.
         memory: :class:`CrossBatchMemory` arguments (``size``, ``start_iter``).
         init_cfg: Standard mmengine init config.
     """
@@ -194,6 +232,7 @@ class RoIEmbedHead(BaseModule):
             'loss_weight': 1.0,
             'ignore_classes': (),
             'background_weight': 1.0,
+            'gather': False,
             **(loss or {}),
         }
         if not 0 <= self.loss_cfg['lambda_sup'] <= 1:
@@ -362,6 +401,10 @@ class RoIEmbedHead(BaseModule):
     ) -> dict[str, Tensor]:
         """The contrastive losses of a batch, and a few numbers to watch.
 
+        With several processes every one runs the same layers, forward and backward,
+        whatever boxes it has: a SyncBN layer that one process skips leaves the others
+        waiting for it forever.
+
         Args:
             detector: The detector this head belongs to (its ``extract_feat`` makes the
                 second view's pyramid; its head holds the towers that are tapped).
@@ -398,15 +441,27 @@ class RoIEmbedHead(BaseModule):
             cls = torch.cat(labels)[obj]
             for c in cfg['ignore_classes']:
                 cls = cls.masked_fill(cls == int(c), -1)
-            if e.shape[0] < 2:
-                zero = (dense1.sum() + dense2.sum()) * 0 + sum(
-                    p.sum() for p in self.projector.parameters()
-                ) * 0
+            # Zero, but it keeps both views and the GeM exponent in the graph when no box
+            # was read from one of them (every object may leave the second view). Empty
+            # slices, as the sum of a half-precision map can overflow and inf * 0 is nan.
+            zero = dense1[:0].float().sum() + dense2[:0].float().sum() + self.pool.p * 0
+            counts = rank_counts(e.shape[0], e_bg.shape[0], device=e.device)
+            # Rows a batch norm of the projector sees: a synced one those of all processes.
+            synced = len(counts) > 1 and isinstance(self.projector[1], nn.SyncBatchNorm)
+            rows = sum(map(sum, counts)) if synced else min(n for n, _ in counts)
+            if rows < 2:  # the same answer on every process
+                zero = zero + sum(p.sum() for p in self.projector.parameters()) * 0
                 return {'loss_supcon': zero, 'loss_ssl': zero.clone()}
             # One projector pass, so its batch norm sees objects and background together.
             z_all = F.normalize(self.projector(torch.cat([e, e_bg])), dim=1)
             z, z_bg = z_all[: e.shape[0]], z_all[e.shape[0] :]
             mem_z, mem_cls = self.memory.read() if self.training else (None, None)
+            new_z, new_cls = z.detach(), cls
+            if cfg['gather'] and len(counts) > 1:
+                other_z, other_cls = gather_from_others(new_z, cls, [n for n, _ in counts])
+                new_z, new_cls = torch.cat([new_z, other_z]), torch.cat([cls, other_cls])
+                mem_z = other_z if mem_z is None else torch.cat([other_z, mem_z])
+                mem_cls = other_cls if mem_cls is None else torch.cat([other_cls, mem_cls])
             tau, w_bg = cfg['temperature'], float(cfg['background_weight'])
             ssl = instance_info_nce(z, obj, weights, tau, mem_z, z_bg, w_bg)
             sup = class_averaged_supcon(
@@ -421,7 +476,7 @@ class RoIEmbedHead(BaseModule):
                 background_weight=w_bg,
             )
             if self.training:
-                self.memory.write(z, cls)
+                self.memory.write(new_z, new_cls)
             lam, scale = cfg['lambda_sup'], cfg['loss_weight']
             same, other = class_cosines(e.detach(), cls)
             extra = {}
@@ -432,7 +487,7 @@ class RoIEmbedHead(BaseModule):
                 }
             return {
                 'loss_supcon': sup * lam * scale,
-                'loss_ssl': ssl * (1 - lam) * scale,
+                'loss_ssl': ssl * (1 - lam) * scale + zero,
                 'gem_p': self.pool.exponent.detach(),
                 'embed_rank': effective_rank(e.detach()),
                 'cos_same': same,
